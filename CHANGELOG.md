@@ -1,164 +1,418 @@
-## [Unreleased]
+## [0.7.7] - 25-12-2026
 
-### Changed
-- Updated the minimum Dart SDK to `3.11.0` and Flutter to `3.47.0`.
-- Updated the stable Dart toolchain dependencies to `ffi 2.2.0`, `meta 1.19.0`, `ffigen 23.0.0`, `lints 6.1.0` and `test 1.33.0`.
-- Regenerated the FFI bindings with ffigen 22 against the pinned, unmodified libsmb2 `6.2` headers, including the new context introspection symbols.
-- Updated every native build script to consume the upstream `libsmb2-6.2` submodule and disable optional Kerberos/GSSAPI discovery through the 6.2 CMake options.
-- Normalized the macOS/iOS xcframework archive root to `libsmb2.xcframework` and added release/checksum markers so stale extracted r8 frameworks cannot be reused.
-- Added a selectable integration-test environment and verified the real Samba suite can target host port `1445` via libsmb2's `host:port` connection form.
-- Refreshed the CI and native-release actions to current stable `checkout`, `upload-artifact`, `download-artifact`, Flutter, and Java setup releases.
-- Kept the fork's Dart event pump, raw libsmb2 build and native lifecycle helper. The upstream 0.1.2 changes require a different patched libsmb2-r7 build and do not replace these teardown guarantees.
-- `Smb2Client` reads and writes pipeline up to 4 requests per context (no native ABI change), sized from the negotiated max read/write size; short replies are re-requested.
-- Reads stage through one reusable native buffer (its size reported to the GC) and return exact-size Dart `Uint8List`s; writes stream through staging instead of copying the whole payload to native memory.
-- `Smb2Stat` keeps timestamps as epoch seconds and builds `DateTime`s lazily; `exists` no longer builds a stat or an exception for a plain not-found.
-- Requests go to the worker with the fewest requests in flight instead of strict round-robin (ties still rotate).
-- `Smb2Pool.connect` validates `workers` (`1..64`), `minWorkers` (`1..workers`) and `idleTimeout` (positive) and throws `RangeError` / `ArgumentError` instead of creating an unusable pool.
-- Each worker uses one shared reply port with request ids instead of a `ReceivePort` per request; the GC finalizer's best-effort handle close is fire-and-forget.
-- Concurrent connection failures on the same handle (read-ahead / pipelined writes) now share a single reconnect + reopen instead of reopening the file once per request; reconnect spawns go through the same serial spawn queue as the initial spawn.
+**Added**
+- `connect` takes `resumeWithin`, how long a download, a stream or a read through a handle waits for the network to return: 30 seconds by default, and `Duration.zero` for no wait.
+- `streamDirectory` takes `onError`, which gets the directories that cannot be read while the walk goes on.
 
-### Fixed
-- `Smb2Client.readFileChunked` advanced by the requested size instead of the bytes actually read, silently dropping data when the server clamped a read below `chunkSize`. It now advances by the real count and throws on a mid-stream 0-byte read; `chunkSize <= 0` is rejected.
-- A zero-length `readHandle`/`readFileRange` returns empty instead of issuing a read with a wrapped-around length; a 0-byte `pwrite` now throws instead of leaving a short file.
-- The event pump's `pollfd` allocation is now freed by a `NativeFinalizer`.
-- A pool handle whose worker had already been replaced by another operation's reconnect now reopens on a live worker instead of retrying on the dead one; a failed reopen leaves the handle invalid instead of reusing its old id on the new worker (which could alias another open file).
-- Removed the obsolete `package_api_docs` analyzer rule and updated the reconnect callback to the current Dart analyzer conventions.
+**Changed**
+- `connect` returns after the first login and the other workers join later, so a wrong password counts as one failed login instead of five.
+- After a lost connection, a read fails only once `resumeWithin` has passed, even with a shorter `timeout`.
+- A server that accepts fewer connections than `workers` no longer makes `connect` fail: the pool works with those it has.
+- The first chunk of `streamFile` is 960 KiB at most, whatever `chunkSize` is, so playback starts sooner on a slow connection.
+- `pauseChecks` and `checkConnections` now apply to watches too.
+- libsmb2 is now [libsmb2-r26](https://github.com/ales-drnz/dart_smb2/releases/tag/libsmb2-r26).
 
-### Added
-- `Smb2Pool.connect` accepts optional `minWorkers` and `idleTimeout` for lazy start and idle shrinking. With `minWorkers < workers`, only `minWorkers` are started up front and extra workers are spawned on demand (serially, like the initial spawn) when every running worker is busy. With `idleTimeout`, extra workers idle for that long are retired; a worker that owns an open handle is never retired. Defaults keep the previous behavior (all workers started up front, none retired). New getters `Smb2Pool.minWorkers` / `maxWorkers` and constant `Smb2Pool.maxWorkersLimit`.
-- `Smb2Pool.streamFile` / `downloadToFile` take an optional `maxInFlight` (default `2`): the next chunk is read while the listener handles the current one. Outstanding reads are awaited and discarded before the handle is closed on cancel, error or early `break`. `maxInFlight: 1` restores strictly serial reads.
-- `Smb2Pool.streamWrite` takes an optional `maxInFlight` (default `2`) that pipelines chunk writes while preserving order and first-error propagation.
-- `Smb2Pool.listSharesOn` and `Smb2Client.listShares` now accept `seal`/`signing` parameters, mirroring `connect`/`Smb2Pool.connect`. Share enumeration against a security-hardened server can now require SMB3 encryption and/or packet signing, matching the guarantees already available for `connect`.
+**Fixed**
+- After a reconnect, a call on an open file fails with `io` if another file has taken its place, instead of going on in the new one; a file made again with the id of the old one can still go unnoticed.
+- `readFile` and `readFileRange` no longer return a mix of two files when the file is replaced while they read it.
+- `uploadFile`, `copy`, `writeFile` and the other whole writes fail with `diskFull` when the server finds its disk full only as it closes the file, and an upload or a copy then leaves the old file in place.
+- A read through a handle goes on through another worker when its own cannot reconnect.
+- A share that is missing while the server starts is found again within seconds, no longer after five minutes.
+- `checkConnections` frees the reads that were waiting on a dead connection.
+- On Windows, a large upload no longer loses its connection when the server is slow to take the data.
+- `writeFileRange` far past the end of a file no longer fails on Windows Server.
+- Replies that came before the server reset the connection are no longer lost.
+- With `pipelined`, a call no longer waits for the reads in flight when the server sends faster than the app takes the data.
+- On ksmbd, renaming or deleting a file right after leaving its stream no longer fails with `inUse`.
 
-## [0.2.0] - 02-07-2026
+## [0.7.6] - 24-12-2026
 
-### Changed
-- **Runs against unmodified upstream libsmb2.** All behavior that previously required patched libsmb2 binaries now lives in the Dart layer, resolving the LGPL concern of shipping modified binaries without published patches:
-  - Replaced libsmb2's sync wrappers (`sync.c`) with a Dart-side event pump (`smb2_*_async` + `poll`/`smb2_service` loop). The pump retries `poll()` on `EINTR` itself — the former `sync.c` patch.
-  - Error classification now consumes the async completion status (a fresh `-errno`) directly instead of the patched `smb2_set_nterror` plumbing. Classification prefers the errno and falls back to the message.
-  - Share enumeration uses the upstream `smb2_share_enum_async` API instead of the custom `smb2_share_enum_sync` addition.
-- Upstream libsmb2 `6.2` is vendored as a git submodule (`third_party/libsmb2`, tag `libsmb2-6.2`) — the pinned hash is the upstream hash, no patches. ffigen and all native builds consume it.
-- Windows errno values (MSVC CRT) are now classified correctly (`ETIMEDOUT`=138, `ECONNREFUSED`=107, …).
-- Kerberos/GSSAPI is disabled in the native builds (build configuration); authentication is NTLMSSP as before.
+**Changed**
+- libsmb2 is now [libsmb2-r25](https://github.com/ales-drnz/dart_smb2/releases/tag/libsmb2-r25).
 
-### Build
-- New `tool/native/` scripts build every platform binary from the pristine submodule sources (macOS/iOS xcframeworks, Android 3 ABIs, Linux x86_64/aarch64, Windows x64/arm64 via MSVC).
-- New `native-release` GitHub workflow: pushing a `libsmb2-r<N>` tag builds all platforms and publishes a GitHub Release with a `SHA256SUMS` manifest. `tool/update_native_checksums.dart` rewrites the pinned checksums in the platform build files from that manifest.
-- New `ci` GitHub workflow: analyze + format, unit tests on Linux/macOS/Windows, the full Samba integration suite on Linux against a vanilla libsmb2 built from the submodule, an ffigen smoke test on macOS, and example-app builds for android/ios/macos/linux/windows.
+**Fixed**
+- On a slow connection, a listing, a read or a write no longer times out while its data is still moving.
+- An upload that fails twice no longer leaves its temporary file on the share.
+- A server whose name has several addresses is reached when the first one does not answer.
+- A file or directory that the server opens after the request has timed out no longer stays open there.
+- Writing a file of 8 MiB with `writeFile` no longer fails on Windows Server.
+- `copyTree` works on ksmbd servers, where it could fail and leave temporary files that could not be removed.
+
+## [0.7.5] - 24-12-2026
+
+**Changed**
+- libsmb2 is now [libsmb2-r24](https://github.com/ales-drnz/dart_smb2/releases/tag/libsmb2-r24).
+
+**Fixed**
+- `deleteFile` and `rmdir(recursive: true)` no longer report a file as deleted when the server refused to delete it.
+
+## [0.7.4] - 23-12-2026
+
+**Changed**
+- A password without a user, and `signing: true` without a password, now fail with `accessDenied` before anything is sent.
+- Connecting without a password now also works on a server that requires signing, if it accepts guests; that session is not signed.
+- libsmb2 is now [libsmb2-r23](https://github.com/ales-drnz/dart_smb2/releases/tag/libsmb2-r23).
+
+**Fixed**
+- With `pipelined: true`, cancelling a call no longer cuts short a `writeFile` that was waiting behind another write, and cancelling that `writeFile` now works.
+
+## [0.7.3] - 23-12-2026
+
+**Contributions**
+- [@kingwill101](https://github.com/kingwill101) reported that `flutter test` failed on macOS, found the cause and proposed the fix ([#7](https://github.com/ales-drnz/dart_smb2/issues/7)).
+
+**Changed**
+- libsmb2 is now [libsmb2-r22](https://github.com/ales-drnz/dart_smb2/releases/tag/libsmb2-r22).
+
+**Fixed**
+- On macOS, `flutter test` no longer fails when the path of your project is long.
+
+## [0.7.2] - 23-12-2026
+
+- New README, guides, images and logo.
+
+## [0.7.1] - 22-12-2026
+
+**Changed**
+- If someone removes or renames a file while you write it and the connection drops, the write now fails with `notFound` instead of creating a new, incomplete file.
+- libsmb2 is now [libsmb2-r21](https://github.com/ales-drnz/dart_smb2/releases/tag/libsmb2-r21).
+
+**Fixed**
+- With `seal: true`, the pool reconnects after a connection lost while a file was closing.
+- The pool tries again within seconds when a server is only short of resources, instead of after five minutes.
+- Cancelling `streamWrite` works at once, even while its source has no data.
+- Uploads, copies and downloads work with file names up to 255 bytes long.
+
+## [0.7.0] - 22-12-2026
+
+**Breaking**
+- A pool opens five connections by default instead of four. The fifth is kept for short calls such as listings, which stay quick during transfers.
+- `idleCheck` is on by default, and checks a connection that has been idle for a minute. See [MIGRATION.md](MIGRATION.md).
+
+**Added**
+- `checkConnections()` checks and restores the connections when your app comes back to the foreground.
+- `pauseChecks()` stops the checks while your app is in the background.
+
+**Changed**
+- `copyTree()` and `rmdir(recursive: true)` handle many small files at once: 200 files copy in a third of a second instead of seven, on a link with 20 ms of delay.
+- Uploads up to 1 MiB and downloads up to 960 KiB need fewer round trips.
+- After a reconnect, the files that were open on the lost connection are free again at once.
+- libsmb2 is now [libsmb2-r20](https://github.com/ales-drnz/dart_smb2/releases/tag/libsmb2-r20).
+
+**Fixed**
+- A cancelled or repeated write can no longer overwrite a newer one.
+- A cancelled or failed `uploadFile()` or `copy()` no longer leaves a temporary file behind.
+- A failed reconnect no longer ends an app that runs in an error zone.
+- A wrong password after a reconnect counts as one failed logon on the server, not one for each connection.
+- `watch()` no longer misses a change made right after it starts.
+
+## [0.6.1] - 20-12-2026
+
+**Added**
+- `connect(connectTimeout:)` limits the time spent connecting, apart from the time a call may take.
+- `Smb2Pool.connect(idleCheck:)` checks a connection that has been idle, so that a call does not wait on a dead one. It is off by default.
+- `Smb2Pool.connect()` and `Smb2Pool.listSharesOn()` take a `cancelToken`.
+- `streamFile()` takes `start` and `end`, for example to play a track from the middle.
+- Pool handles have `read`, `write` and `close`, and one opened for reading knows the `size` of its file.
+
+**Changed**
+- Cancelling stops a read, a write or a listing in progress, and the connection stays up. A cancelled `writeFile()` may leave part of its data.
+- Small files and small directories need fewer round trips.
+- After a reconnect, `mkdir()`, `rmdir()`, `deleteFile()` and `rename()` check whether the server had already done the work, and are sent again only if it had not.
+- libsmb2 is now [libsmb2-r19](https://github.com/ales-drnz/dart_smb2/releases/tag/libsmb2-r19).
+
+**Fixed**
+- Reads no longer end early when a server sends less than it was asked for.
+- A cancelled connect, or a `disconnect()` during a reconnect, no longer leaves a session open on the server.
+- On 32-bit devices, reading a whole file of 4 GiB or more fails with `invalidParam` instead of overrunning memory.
+
+## [0.6.0] - 15-12-2026
+
+**Added**
+- OpenHarmony and HarmonyOS 5.0 or later, with Flutter-OH 3.41.9.
+- Tizen 6.0 TVs, with flutter-tizen. The TV emulator needs the user define `tizen: true`.
+- Apple TV, with flutter-tvos on Flutter 3.50 or later. The simulator needs the user define `tvos_simulator: true`.
+
+**Changed**
+- A build for 32-bit arm Linux now bundles the Tizen library, unless you turn that off. See [MIGRATION.md](MIGRATION.md).
+- `Smb2ErrorType.fromErrno()` reads the error numbers of tvOS as Apple's.
+- libsmb2 is now [libsmb2-r18](https://github.com/ales-drnz/dart_smb2/releases/tag/libsmb2-r18).
+
+## [0.5.3] - 14-12-2026
+
+**Changed**
+- A user that the server turns into a guest now fails with `accessDenied`. Connect without a user to reach a share that allows guests. See [MIGRATION.md](MIGRATION.md).
+- On SMB 3.1.1, `connect()` fails with `accessDenied` if the server does not sign the end of the logon.
+- libsmb2 is now [libsmb2-r17](https://github.com/ales-drnz/dart_smb2/releases/tag/libsmb2-r17).
+
+**Fixed**
+- A watch that fails reports the server's error instead of `unknown`.
+- Another client can rename or delete a directory you are watching.
+- On ksmbd, the SMB server of the Linux kernel, reads of more than about 1 MiB, `echo()` and `deleteFile()` on a symbolic link work.
+- On 32-bit ARM, some replies could crash the app.
+
+## [0.5.2] - 30-11-2026
+
+**Added**
+- `Smb2Pool.connect(pipelined: true)`, still experimental, sends several reads at once on one connection, so a `stat()` no longer waits behind a large read.
+
+**Changed**
+- Small files are read and written in one round trip instead of three, and small directories are listed in two instead of four.
+- `copy()` and `copyTree()` ask the server to copy the data, and pass it through your device only if the server refuses.
+- libsmb2 is now [libsmb2-r16](https://github.com/ales-drnz/dart_smb2/releases/tag/libsmb2-r16).
+
+**Fixed**
+- A client that is dropped without `disconnect()` while it watches closes its connection.
+- A `pipelined` connection that times out while closing no longer ends the app.
+
+## [0.5.1] - 29-11-2026
+
+**Added**
+- `Smb2Pool.connect(interactiveWorkers:)` keeps some connections for short calls such as `stat()`, so they do not wait behind a transfer.
+
+**Changed**
+- Large directories list in far fewer round trips.
+- `streamDirectory()`, `copyTree()` and `rmdir(recursive: true)` work on several directories at once.
+- `streamFile()` and `downloadToFile()` read further ahead when the pool has more than one connection.
+- `readFileRange()` past the end of a file returns what is left, whatever the `length`.
+- libsmb2 is now [libsmb2-r15](https://github.com/ales-drnz/dart_smb2/releases/tag/libsmb2-r15).
+
+## [0.5.0] - 21-11-2026
+
+**Changed**
+- `connect()` fails with `accessDenied` instead of `auth` when the server never completes the logon.
+- libsmb2 is now [libsmb2-r14](https://github.com/ales-drnz/dart_smb2/releases/tag/libsmb2-r14), built from version 7.0.0.
+
+**Fixed**
+- A malicious server can no longer make a read write outside its buffer, or fill the memory with a listing.
+- A client dropped without `disconnect()` no longer leaks its open files.
+
+## [0.4.1] - 15-11-2026
+
+**Added**
+- `Smb2Client.listShares()` and `Smb2Pool.listSharesOn()` take `seal`, `signing` and `version`, as `connect()` does.
+
+**Changed**
+- libsmb2 is now [libsmb2-r13](https://github.com/ales-drnz/dart_smb2/releases/tag/libsmb2-r13).
+
+**Fixed**
+- A server can no longer crash the app with messages that nobody asked for.
+- A reply that stops halfway fails with `timeout` instead of keeping the call waiting forever.
+- With `signing: true`, a server that cannot sign fails with `accessDenied` instead of `inUse`.
+- On SMB 3.1.1, guests can reach the shares that allow them.
+
+## [0.4.0] - 14-11-2026
+
+**Contributions**
+- [@KuZaRV99](https://github.com/KuZaRV99) found that an upload which reconnects cannot rename its temporary file, and why ([libsmb2-scripts#1](https://github.com/ales-drnz/libsmb2-scripts/pull/1)).
+
+**Breaking**
+- `Smb2Client.readFileChunked()` fails with `io` if the file shrinks while it is read, instead of stopping early without an error. See [MIGRATION.md](MIGRATION.md).
+
+**Changed**
+- A client that has watched a directory keeps its connection until `disconnect()`.
+- libsmb2 is now [libsmb2-r12](https://github.com/ales-drnz/dart_smb2/releases/tag/libsmb2-r12).
+
+**Fixed**
+- `uploadFile()`, `copy()` and `copyTree()` finish after a lost connection, and leave no temporary file.
+- An isolate that ends while its `Smb2Client` is watching no longer ends the whole app.
+- `timeout: Duration.zero` no longer makes a pool give up connecting after 15 seconds.
+- A date that the server does not keep is the Unix epoch, instead of one far in the future.
+- `Smb2CancelToken.cancel()` reaches every call that uses the token, even if one of them throws.
+
+## [0.3.0] - 8-11-2026
+
+**Breaking**
+- `Smb2Pool.streamWrite()` returns the number of bytes written.
+- Every name deprecated in 0.2.0 is gone. See [MIGRATION.md](MIGRATION.md).
+
+**Added**
+- `watch()` tells you about the changes in a directory. On a pool it reconnects by itself.
+- `copy()`, `copyTree()` and `uploadFile()` on the pool, with progress.
+- `streamDirectory()` lists a directory, or a whole tree, as a stream.
+- `mkdir(recursive: true)` and `rmdir(recursive: true)` on the pool.
+- `rename(overwrite: true)` replaces an existing file.
+- `link()` and `symlink()` create hard and symbolic links.
+- `Smb2Stat.fileId`, and `onProgress` and `length` on `streamWrite()`.
+
+**Changed**
+- When a download or an upload fails because of the local file, `Smb2Exception.path` is the local path.
+- The libraries are five to thirteen times larger, because they now include OpenSSL for signing and encryption.
+- libsmb2 is now [libsmb2-r11](https://github.com/ales-drnz/dart_smb2/releases/tag/libsmb2-r11).
+
+## [0.2.5] - 5-11-2026
+
+**Changed**
+- libsmb2 is now [libsmb2-r10](https://github.com/ales-drnz/dart_smb2/releases/tag/libsmb2-r10).
+
+**Fixed**
+- A request on an encrypted session is never sent in the clear.
+- A reply that is too long, or meant for another command, is refused.
+- The logon no longer sends uninitialised memory to the server.
+- On 32-bit Android, a logon with a password and no user no longer reads out of bounds.
+
+## [0.2.4] - 2-11-2026
+
+**Changed**
+- The README is shorter, and the guides moved to the API reference.
+
+## [0.2.3] - 22-10-2026
+
+**Changed**
+- In a Flutter app, Flutter 3.47 is the minimum, which the build hook needs.
+
+## [0.2.2] - 21-10-2026
+
+**Contributions**
+- [@freeKC](https://github.com/freeKC) reported that a user with an empty password logged on anonymously, and proposed the fix ([#4](https://github.com/ales-drnz/dart_smb2/issues/4)).
+
+**Breaking**
+- `password: ''` with a user now logs on as that user. If the account has a password, this fails with `auth`, where it used to log on anonymously.
+
+**Fixed**
+- A user with an empty password can reach servers that refuse anonymous logons, such as the Freebox Server.
+
+## [0.2.1] - 13-10-2026
+
+**Changed**
+- Only the README changed.
+
+## [0.2.0] - 13-10-2026
+
+**Breaking**
+- dart_smb2 is a plain Dart package, and a build hook brings libsmb2. It needs Dart 3.10, and `minSdk` 24 on Android.
+- `Smb2Exception` takes named arguments, and `Smb2ErrorType` has new values. Several failures have a more precise type.
+- `downloadToFile()` takes the destination as a path, and the file appears only when it is complete.
+- `mkdir()`, `rmdir()`, `deleteFile()` and `rename()` are not repeated after a network failure.
+- `rmdir()` refuses files, and `deleteFile()` refuses directories.
+- `Smb2Client.listShares()` is static, and the public classes are `final`. See [MIGRATION.md](MIGRATION.md).
+
+**Added**
+- `Smb2CancelToken` cancels the calls of a pool.
+- `Smb2Exception` has `isNetworkFailure`, `isTransient`, `isNotFound`, `isCancelled`, `isAuthError` and `ntStatus`.
+- `Smb2Stat` has `accessed`, `changed`, `attributes` and `isHidden`.
+- `Smb2ShareInfo.remark`, and `maxReadSize` and `maxWriteSize` on `Smb2Client`.
+- `openFileWrite(truncate:)`, `isClosed` and `defaultChunkSize` on `Smb2Pool`.
+
+**Changed**
+- Error types come from the server's own status, so they are the same on every platform.
+- Calls go to the least busy connection, and a lost one is replaced in the background while the others work.
+- `timeout: Duration` replaces `timeoutSeconds:`, and several methods of `Smb2Client` take the names of the pool's. The old names are deprecated.
+- On Linux, glibc 2.25 is enough instead of 2.38.
+- libsmb2 is now [libsmb2-r9](https://github.com/ales-drnz/dart_smb2/releases/tag/libsmb2-r9).
+
+**Fixed**
+- Closing a handle twice no longer ends the app.
+- `readFileRange()` and `readFileChunked()` return all the data when a read is larger than the server allows.
+- A handle works again after its connection has been replaced.
+- `downloadToFile()` no longer empties the destination when the remote file is missing.
+
+## [0.1.3] - 19-09-2026
+
+**Contributions**
+- [@laurentiugh](https://github.com/laurentiugh) reported the crash on a share that stopped answering, traced it to libsmb2 and verified the fix ([#3](https://github.com/ales-drnz/dart_smb2/issues/3)).
+
+**Changed**
+- libsmb2 is now [libsmb2-r8](https://github.com/ales-drnz/dart_smb2/releases/tag/libsmb2-r8).
+
+**Fixed**
+- Opening a file or listing a directory on a share that stopped answering throws a `timeout` error instead of ending the app.
+- Opening a file no longer leaks a few bytes of memory.
+
+## [0.1.2] - 24-08-2026
+
+**Changed**
+- libsmb2 is now [libsmb2-r7](https://github.com/ales-drnz/dart_smb2/releases/tag/libsmb2-r7).
+
+**Fixed**
+- On Windows, the random numbers of logons and encryption come from the system's secure generator.
+- Listing shares no longer makes the memory accesses suspected of a crash on 32-bit ARM ([#2](https://github.com/ales-drnz/dart_smb2/issues/2)).
+
+## [0.1.1] - 19-07-2026
+
+**Added**
+- `setFileTimes()` sets when a remote file or directory was last modified and accessed ([#1](https://github.com/ales-drnz/dart_smb2/issues/1)).
+
+**Changed**
+- libsmb2 is now [libsmb2-r6](https://github.com/ales-drnz/dart_smb2/releases/tag/libsmb2-r6).
 
 ## [0.1.0] - 28-05-2026
 
-### Changed
-- General refactor of the code.
-- Rewrote the FFI layer with ffigen and simplified the internals; temporary native memory is now freed automatically.
-- `Smb2Client.open()` no longer takes a path; the native library already loads automatically.
+**Breaking**
+- `CachedSmb2Pool` is gone. Keep the results of `stat()` and `listDirectory()` yourself if you need a cache.
+- `Smb2Client.open()` no longer takes a path.
 
-### Removed
-- `CachedSmb2Pool` and built-in caching. The pool no longer caches `stat` / `listDirectory` — cache at your own layer if you need to.
-
-### Fixed
-- `listDirectory` and `listShares` now work correctly on 32-bit Android.
-- `readlink` handles long symlink targets correctly.
-- File paths containing NUL characters are rejected instead of being silently cut short.
-- Pool operations no longer hang if a worker dies mid-request — they fail fast and reconnect.
-- Interrupted downloads now raise an error instead of finishing short and silent.
-- Several handle and reconnect edge cases under heavy concurrency are handled cleanly.
+**Fixed**
+- `listDirectory()` and `listShares()` work on 32-bit Android.
+- An interrupted download throws an error instead of ending short.
+- Calls no longer hang when a worker of the pool dies.
+- `readlink()` reads long targets, and paths with a NUL character are refused.
 
 ## [0.0.8] - 25-05-2026
 
-### Fixed
-- General minor fixes.
+**Fixed**
+- Small fixes.
 
 ## [0.0.7] - 25-05-2026
 
-### Docs
-- Branding realignment with the rest of the libraries.
+**Added**
+- 32-bit ARM on Android, and arm64 on Linux and Windows.
 
-### Build
-- Improvements to Swift Package Manager on both iOS and macOS.
-- iOS and macOS now ship a dynamic xcframework.
-- Bumped minimum deployment targets to iOS `15.0` and macOS `12.0`.
-- Added Android `armeabi-v7a` (32-bit ARM), Linux `aarch64` and Windows `arm64` binaries.
-- Updated libs to `libsmb2-r5` across all platforms.
+**Changed**
+- The minimum is iOS 15.0 and macOS 12.0.
+- libsmb2 is now [libsmb2-r5](https://github.com/ales-drnz/dart_smb2/releases/tag/libsmb2-r5).
 
 ## [0.0.6] - 24-04-2026
 
-### Added
-- `Smb2Pool.withFile(path, body, {knownSize})` and scoped `Smb2File` — opens a read handle, runs the callback, guarantees `closeHandle` on any exit (exception, early return, cancellation). Replaces the `openFileWithSize` + `readFromHandle` + `closeHandle` boilerplate at every call site.
-- `Smb2Pool.downloadToFile(path, File destFile, {chunkSize, onProgress, isCanceled})` — one-call download of an SMB file to a local `File` streaming through a single persistent handle.
-- `onProgress(received, total)` and `isCanceled()` callbacks to `Smb2Pool.streamFile`. Cancellation throws `Smb2Exception`; the handle is always closed.
-- `Finalizer` on `Smb2PoolHandle` that best-effort-closes handles leaked by the caller. Safety net only — prefer explicit `closeHandle` or `withFile` for deterministic cleanup.
+**Breaking**
+- `Smb2Isolate` is gone: use `Smb2Pool.connect(workers: 1)`.
 
-### Fixed
-- `streamFile` was implemented on top of `readFileRange`, which does `open + pread + close` per chunk — a 50 MiB read in 1 MiB chunks meant 50 SMB2 Create/Close pairs on the wire. It now uses a single persistent handle (1 Create + N Reads + 1 Close) and chunks at libsmb2's server-negotiated `MaxReadSize`.
-- `Smb2Pool.fsyncHandle` and `ftruncateHandle` now go through the auto-reconnect path. A disconnect mid-operation previously surfaced a raw worker-send failure instead of a clean reconnect + retry.
-- `closeHandle` is idempotent; calling it twice on the same handle is a no-op (previously it would fail with "Invalid handle" on the second call).
+**Added**
+- `Smb2Pool.withFile()` opens a file, runs your function and always closes the file.
+- `Smb2Pool.downloadToFile()` downloads a file in one call.
+- `streamFile()` reports its progress and can be cancelled.
 
-### Removed
-- `Smb2Isolate`. It duplicated `Smb2Pool(workers: 1)` with a divergent error format and no auto-reconnect. Use `Smb2Pool.connect(..., workers: 1)` instead.
-
-### Docs
-- Rewrote the README around `Smb2Pool` as the default entry point. New sections: Scoped File Access (`withFile`), Download to File, Low-Level File Handles.
-
-### Example
-- New demo cards in the example app for `withFile`, `downloadToFile`, `openFileWithSize`, `fsyncHandle`, and an Error Classification card that exercises `stat` / `exists` / `deleteFile` on missing paths and reports the resolved `Smb2ErrorType`. Wired `onProgress` into the `streamFile` card.
-
-### Build
-- Patched libsmb2's completion callbacks (`create_cb_1`, `fstat_cb_1`, `getinfo_cb_3`, `trunc_cb_3`, `rename_cb_3`, `ftrunc_cb_1`) to populate the NT error on the context via `smb2_set_nterror`. Previously `stat`/`exists`/`mkdir`/`rmdir`/`deleteFile`/`rename`/`truncate`/`ftruncate` silently surfaced as `Smb2ErrorType.unknown` with `errno=0` and an empty message on any failure — so `exists()` could not detect `fileNotFound` and `mkdir()` could not detect `alreadyExists`.
-- Updated binaries to `libsmb2-r4`.
-
+**Fixed**
+- `streamFile()` opens the file once instead of once for each chunk.
+- `exists()`, `mkdir()` and other calls report the real error instead of `unknown`.
+- `fsyncHandle()` and `ftruncateHandle()` reconnect like the other calls, and `closeHandle()` can be called twice.
 
 ## [0.0.5] - 12-04-2026
 
-### Fixed
-- Incorrect lib version in `.podspec`.
-
+**Fixed**
+- The podspec has the right version of the library.
 
 ## [0.0.4] - 12-04-2026
 
-### Fixed
-- Linux `libsmb2.so` was built as ARM64 (Docker default on Apple Silicon) and failed to load on x86_64 hosts; build now forces `--platform=linux/amd64`.
-- Windows `libsmb2.dll` had unbundled MinGW runtime dependencies (`libgcc_s_seh-1.dll`, `libwinpthread-1.dll`); now statically linked with `-static -static-libgcc`.
-- `Smb2Exception: Poll failed` on Android and Linux during connect — patched libsmb2 `sync.c` to retry `poll()` on `EINTR` (signals from ART/Dart VM were aborting the syscall).
-
-### Build
-- Updated binaries to `libsmb2-r3`.
-
+**Fixed**
+- On Linux x86_64 and on Windows, the library loads.
+- On Android and Linux, connecting no longer fails with "Poll failed".
 
 ## [0.0.3] - 12-04-2026
 
-### Fixed
-- Transport failures (`POLLHUP`, `POLLERR`, socket read/write errors, connect failures, lost tree-id after server-side idle teardown, …) now classify as `Smb2ErrorType.connection` instead of `unknown`.
+**Fixed**
+- Lost and refused connections are reported as `connection` instead of `unknown`.
 
+## [0.0.2] - 9-04-2026
 
-## [0.0.2] - 09-04-2026
+**Added**
+- Writing files, `mkdir()`, `rmdir()`, `deleteFile()`, `rename()`, `truncate()`, `exists()`, `statvfs()`, `readlink()` and `echo()`.
+- `seal`, `signing` and `version` choose how the connection is protected.
 
-### Added
-- Write operations, write handles, file management (`mkdir`, `rmdir`, `deleteFile`, `rename`, `truncate`), filesystem info (`statvfs`, `readlink`, `echo`, `fsync`, `ftruncate`, `exists`), security options (`seal`, `signing`, `version`), `Smb2Version` enum, `Smb2StatVfs` type.
+**Fixed**
+- `fileSize()` throws when it fails, `streamWrite()` is not repeated after a failure, and a write no longer hangs.
 
-### Fixed
-- libsmb2 thread safety mutex, zero-copy isolate transfers, `Smb2Isolate.disconnect()` graceful shutdown, `streamWrite` no retry on failure, unified error encoding, write loop infinite hang, `fileSize()` now throws, `truncate()` negative length validation, allocator consistency, `listdir` capacity overflow, `TransferableTypedData` fresh per retry.
+## [0.0.1+2] - 8-04-2026
 
-### Example
-- Flutter app with server management, 12 read demo cards, 10 write demo cards.
+**Fixed**
+- The Android manifest is right.
 
-### Build
-- Updated binaries to `libsmb2-r2`.
+## [0.0.1+1] - 8-04-2026
 
+**Fixed**
+- Small fixes.
 
-## [0.0.1+2] - 08-04-2026
+## [0.0.1] - 7-04-2026
 
-### Fixed
-- AndroidManifest.xml.
-
-
-## [0.0.1+1] - 08-04-2026
-
-### Fixed
-- Minor fixes.
-
-
-## [0.0.1] - 07-04-2026
-
-### Added
+**Added**
 - Initial release.

@@ -2,127 +2,419 @@
 // All rights reserved.
 // Use of this source code is governed by BSD 3-Clause license that can be found in the LICENSE file.
 
-/// Pool-scoped file handles. [Smb2PoolHandle] binds an open file to a
-/// specific worker isolate (handles can only be used on the worker that
-/// opened them); [Smb2File] is the scoped wrapper [Smb2Pool.withFile]
-/// hands to user code.
+/// Files opened through a [Smb2Pool].
 library;
 
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:meta/meta.dart';
+
+import '../smb2_cancel_token.dart';
+import '../smb2_error_type.dart';
+import '../smb2_exception.dart';
+import 'file_identity.dart';
 import 'pool.dart';
+import 'protocol.dart';
 import 'worker.dart';
 
-/// Opaque handle to an open file on a specific worker.
+/// A worker slot of a pool: the worker serving it now, and what is under way
+/// to replace it.
+@internal
+final class Slot {
+  /// The worker serving the slot now.
+  Worker worker;
+
+  /// Whether a worker has ever connected for the slot: the pool is made with
+  /// one that has, and works without the others.
+  bool joined = false;
+
+  /// Whether the slot has tried to connect.
+  bool tried = false;
+
+  /// Whether the first connection of the slot is being made.
+  bool joining = false;
+
+  /// Why the server would not take one more connection, for a slot that never
+  /// [joined] while others did: it is tried again now and then, and the
+  /// others are not held back by it.
+  Smb2Exception? leftOut;
+
+  /// The replacement being connected, while there is one: completes with
+  /// the [Worker], or with the error it failed with as a value.
+  Future<Object>? reconnecting;
+
+  /// The background retry after a failed reconnect, while one is due.
+  Timer? retry;
+
+  /// Reconnects that failed in a row, for the retry's backoff.
+  int failures = 0;
+
+  /// The [Probe] on its way to [worker], with the reconnect it may lead
+  /// to, while there is one.
+  Future<void>? probe;
+
+  /// Calls that wait for [probe], not sent yet.
+  int held = 0;
+
+  /// Open files that keep this slot alive between calls.
+  int openHandles = 0;
+
+  /// What a new call would find before it: the requests of [worker] and
+  /// the calls held.
+  int get load => worker.load + held;
+
+  /// The echo of [probe] alone, with the error it failed with or null.
+  Future<Object?>? echo;
+
+  /// The worker a [Probe] found dead, with why its reconnect then failed:
+  /// a call that waited for that probe fails with it instead of trying the
+  /// same reconnect again at once.
+  (Worker, Smb2Exception)? lost;
+
+  /// Why the reconnect of [worker] that a probe started failed, while
+  /// [worker] is still that dead one; null otherwise.
+  Smb2Exception? get lostOnProbe => switch (lost) {
+    (final dead, final why) when identical(dead, worker) && !dead.isUsable =>
+      why,
+    _ => null,
+  };
+
+  /// Whether the slot is one of the pool's interactive workers, which
+  /// serve [Interactive] requests only.
+  final bool interactive;
+
+  /// A slot whose worker is still to connect.
+  Slot({this.interactive = false}) : worker = Worker.absent();
+}
+
+/// A file opened through a [Smb2Pool], bound to one of its workers.
 ///
-/// Use with [Smb2Pool.readFromHandle] and [Smb2Pool.closeHandle], or
-/// prefer [Smb2Pool.withFile] / [Smb2Pool.streamFile] /
-/// [Smb2Pool.downloadToFile] which manage the handle lifecycle for you.
+/// Read it with [read], write it with [write] and close it with [close],
+/// or pass it to the pool's handle methods ([Smb2Pool.readFromHandle],
+/// [Smb2Pool.writeToHandle], [Smb2Pool.closeHandle], ...), which these
+/// are; or let [Smb2Pool.withFile] and the streaming helpers manage it.
 ///
-/// If this object is garbage-collected without [Smb2Pool.closeHandle]
-/// being called, a `closeHandle` command is sent to the worker as a
-/// best-effort safety net. Rely on explicit close (or the scoped
-/// helpers) for deterministic cleanup.
-class Smb2PoolHandle {
-  /// The worker isolate that owns this open file. Swapped on reconnect.
-  ///
-  /// Assigning moves the handle's slot in the per-worker open-handle
-  /// count, which keeps the pool from retiring an idle worker that still
-  /// owns open files.
-  Worker get worker => _worker;
-  set worker(Worker value) {
-    if (identical(value, _worker)) return;
-    if (!closed) {
-      _worker.openHandles--;
-      value.openHandles++;
-    }
-    _worker = value;
-  }
-
-  Worker _worker;
-
-  /// The worker-local handle id. Swapped when the handle is reopened.
-  int id;
-
-  /// Placeholder [id] while a reopen is pending (or after it failed). Worker
-  /// ids are non-negative, so the worker rejects it as an invalid handle.
-  static const int noId = -1;
-
-  /// The share-relative path this handle was opened for (used to reopen).
+/// When the worker's connection drops, the pool reconnects it and opens
+/// the file again before the next call on the handle, so a handle outlives
+/// a reconnect; one that reads goes to another worker when its own cannot.
+/// When another file is at its path by then, the calls on it fail with
+/// [Smb2ErrorType.io] rather than go on in that one. Once closed it stays
+/// closed: closing it again does nothing, and any other use throws a
+/// [Smb2Exception] of type [Smb2ErrorType.state]. A handle dropped without
+/// being closed is closed when it is garbage collected.
+///
+/// {@category Reading and writing}
+final class Smb2PoolHandle {
+  /// The share-relative path the handle was opened for.
   final String path;
 
-  /// Whether [Smb2Pool.closeHandle] has been called for this handle.
-  bool closed = false;
+  /// Whether the handle writes (it was opened with
+  /// [Smb2Pool.openFileWrite]).
+  final bool writable;
 
-  /// Bind a handle to its owning [worker] / [id] and arm the GC finalizer.
-  Smb2PoolHandle(Worker worker, this.id, this.path) : _worker = worker {
-    worker.openHandles++;
-    _finalizer.attach(this, HandleRef(worker, id), detach: this);
+  /// The size of the file when the handle was opened for reading, which
+  /// the reply to the open carries: knowing it takes no request of its
+  /// own. Null for a handle opened for writing.
+  final int? size;
+
+  final Smb2Pool _pool;
+
+  /// Whether the file is a temporary one of the pool's, opened so that it
+  /// can be renamed or removed while a handle is open.
+  final bool _temporary;
+
+  Slot _slot;
+
+  /// The worker that has the file open, as [_id].
+  Worker _worker;
+  int _id;
+  FileIdentity _identity;
+  bool _closed = false;
+
+  /// The file being opened again: completes with null, or with the error it
+  /// failed with as a value, for the callers of any zone.
+  Future<Object?>? _reopening;
+
+  /// The calls started before a close and not sent yet (see
+  /// [Smb2PoolHandleInternal.started]).
+  final Set<Completer<void>> _started = {};
+
+  /// The calls made and not sent yet, by number, oldest first.
+  final Set<int> _unsent = {};
+
+  /// The calls sent and not done yet, oldest first, by the worker each went
+  /// to. One sent to a worker replaced since may come back, to be repeated.
+  final Map<Worker, Set<int>> _sent = {};
+
+  /// The calls that wait for those before them (see
+  /// [Smb2PoolHandleInternal.turn]).
+  final Map<int, Completer<void>> _turns = {};
+  int _nextCall = 0;
+
+  Smb2PoolHandle._(
+    this._pool,
+    this._slot,
+    Opened file,
+    this.path, {
+    required this.writable,
+    bool temporary = false,
+  }) : _temporary = temporary,
+       size = writable ? null : file.size,
+       _id = file.id,
+       _identity = file.identity,
+       _worker = _slot.worker {
+    _slot.openHandles++;
+    _finalizer.attach(this, _Leak(_slot, _worker, _id), detach: this);
   }
 
-  /// Re-attach the finalizer after a reconnect swapped [worker] / [id].
-  /// Without this, a leaked handle would send `closeHandle` to the dead
-  /// original worker and miss the live handle on the reconnected one.
-  void refreshFinalizer() {
-    if (closed) return;
-    _finalizer.detach(this);
-    _finalizer.attach(this, HandleRef(worker, id), detach: this);
-  }
+  /// Whether [Smb2Pool.closeHandle] was called on the handle.
+  bool get isClosed => _closed;
 
-  /// Internal cleanup hook called by [Smb2Pool.closeHandle] right before
-  /// the close cmd is sent. Detaches the finalizer so we don't double-
-  /// close on GC.
-  void markClosed() {
-    if (!closed) _worker.openHandles--;
-    closed = true;
-    _finalizer.detach(this);
-  }
+  /// Reads [length] bytes at [offset]: fewer only when the file ends
+  /// first. Same as [Smb2Pool.readFromHandle].
+  Future<Uint8List> read({
+    int offset = 0,
+    required int length,
+    Smb2CancelToken? cancelToken,
+  }) => _pool.readFromHandle(
+    this,
+    offset: offset,
+    length: length,
+    cancelToken: cancelToken,
+  );
 
-  /// Finalizer that best-effort-closes handles leaked by the caller.
-  /// The callback must not reference the enclosing `Smb2PoolHandle` —
-  /// only the captured worker + id are allowed (otherwise the object
-  /// can never become unreachable).
-  ///
-  /// Fire-and-forget: no reply port is allocated since nobody awaits the
-  /// outcome (the worker skips the reply when `replyTo` is null).
-  static final Finalizer<HandleRef> _finalizer = Finalizer<HandleRef>((ref) {
-    ref.worker.openHandles--;
-    if (ref.id != noId) {
-      ref.worker.post('closeHandle', {'handleId': ref.id});
-    }
+  /// Writes [data] at [offset]. Same as [Smb2Pool.writeToHandle].
+  Future<void> write(
+    Uint8List data, {
+    int offset = 0,
+    Smb2CancelToken? cancelToken,
+  }) =>
+      _pool.writeToHandle(this, data, offset: offset, cancelToken: cancelToken);
+
+  /// Closes the handle. Same as [Smb2Pool.closeHandle].
+  Future<void> close() => _pool.closeHandle(this);
+
+  static final _finalizer = Finalizer<_Leak>((leak) {
+    leak.slot.openHandles--;
+    leak.worker.post(CloseHandle(leak.id));
   });
 }
 
-/// A captured {worker, handleId} pair the finalizer can close without
-/// holding a reference to the [Smb2PoolHandle] Dart object.
-class HandleRef {
-  /// The worker isolate that owns the handle.
+/// The worker and id of a handle, for the finalizer (which must not keep
+/// the handle itself alive).
+final class _Leak {
+  final Slot slot;
   final Worker worker;
-
-  /// The worker-local handle id to close.
   final int id;
-
-  /// Capture the {worker, id} pair for the finalizer.
-  HandleRef(this.worker, this.id);
+  const _Leak(this.slot, this.worker, this.id);
 }
 
-/// A file opened inside [Smb2Pool.withFile].
+/// Package-private access to [Smb2PoolHandle] for the pool.
+@internal
+extension Smb2PoolHandleInternal on Smb2PoolHandle {
+  /// A handle of [pool] for the [file] that [slot]'s worker opened.
+  static Smb2PoolHandle create(
+    Smb2Pool pool,
+    Slot slot,
+    Opened file,
+    String path, {
+    required bool writable,
+    bool temporary = false,
+  }) => Smb2PoolHandle._(
+    pool,
+    slot,
+    file,
+    path,
+    writable: writable,
+    temporary: temporary,
+  );
+
+  /// Whether the file is a temporary one of the pool's.
+  bool get temporary => _temporary;
+
+  /// The slot whose worker holds the file, or will once it is opened again.
+  Slot get slot => _slot;
+
+  /// Leaves the slot, whose worker is lost, for [other]: the file is opened
+  /// again there.
+  void moveTo(Slot other) {
+    if (!_closed) {
+      _slot.openHandles--;
+      other.openHandles++;
+      Smb2PoolHandle._finalizer
+        ..detach(this)
+        ..attach(this, _Leak(other, _worker, _id), detach: this);
+    }
+    _slot = other;
+    _wakeNext();
+  }
+
+  /// The worker-local id of the open file.
+  int get id => _id;
+
+  /// Whether the file is not open on the slot's worker, which took the place
+  /// of the one that had it.
+  bool get isStale => !identical(_worker, _slot.worker);
+
+  /// Marks the handle closed and returns the calls started before, which
+  /// the close waits for to be sent (see [started]); null when it was
+  /// closed already.
+  List<Future<void>>? markClosed() {
+    if (_closed) return null;
+    _closed = true;
+    _slot.openHandles--;
+    Smb2PoolHandle._finalizer.detach(this);
+    return waiting;
+  }
+
+  /// The worker and id to close the file on, once the calls started
+  /// before the close are sent; null when the worker is gone, and the file
+  /// went with it.
+  (Worker, int)? get closeTarget => _worker.isUsable ? (_worker, _id) : null;
+
+  /// The calls started and not sent yet (see [started]), as they are now.
+  List<Future<void>> get waiting => [for (final c in _started) c.future];
+
+  /// Registers a call that has to wait before it is sent (the check of
+  /// its worker's line): a close that comes meanwhile is sent after it, as
+  /// it would be had the call not waited. Call the function returned once
+  /// the call is sent or has given up; calling it again does nothing.
+  void Function() started() {
+    final call = Completer<void>();
+    _started.add(call);
+    return () {
+      if (_started.remove(call)) call.complete();
+    };
+  }
+
+  /// Numbers a call on the handle: the calls are sent, and after a network
+  /// failure sent again, in the order of their numbers. [leave] ends it.
+  int enter() {
+    final call = _nextCall++;
+    _unsent.add(call);
+    return call;
+  }
+
+  /// [call] was sent to the slot's current worker.
+  void sentNow(int call) {
+    _forget(call);
+    (_sent[_slot.worker] ??= {}).add(call);
+    _wakeNext();
+  }
+
+  /// [call] is over, whatever its outcome.
+  void leave(int call) {
+    _forget(call);
+    _wakeNext();
+  }
+
+  void _forget(int call) {
+    if (_unsent.remove(call)) return;
+    _sent.removeWhere((_, calls) => calls.remove(call) && calls.isEmpty);
+  }
+
+  /// The oldest call that is not over nor with the slot's current worker.
+  int? get _oldest {
+    int? oldest = _unsent.firstOrNull;
+    for (final MapEntry(key: worker, value: calls) in _sent.entries) {
+      if (identical(worker, _slot.worker)) continue;
+      if (oldest == null || calls.first < oldest) oldest = calls.first;
+    }
+    return oldest;
+  }
+
+  void _wakeNext() {
+    if (_turns.isEmpty) return;
+    final oldest = _oldest;
+    if (oldest != null) _turns.remove(oldest)?.complete();
+  }
+
+  /// Whether every call made before [call] is over, or with the slot's
+  /// current worker, which keeps their order.
+  bool isTurn(int call) {
+    final oldest = _oldest;
+    return oldest == null || oldest >= call;
+  }
+
+  /// Completes once [isTurn] is true for [call].
+  Future<void> turn(int call) =>
+      isTurn(call) ? Future.value() : (_turns[call] ??= Completer()).future;
+
+  /// Opens the file again on the slot's current worker, once for any
+  /// number of concurrent callers. Fails with [Smb2ErrorType.io] when
+  /// another file is at its path.
+  Future<void> reopen(Future<Opened> Function(Worker worker) open) {
+    final reopening = _reopening ??= () async {
+      try {
+        final worker = _slot.worker;
+        final Opened(:id, :identity) = await open(worker);
+        // The name of a temporary file is the pool's own: nobody makes
+        // another there.
+        if (!_temporary && !_identity.isStill(identity, writing: writable)) {
+          worker.post(CloseHandle(id));
+          throw Smb2Exception(
+            'The file was replaced by another while it was open',
+            type: Smb2ErrorType.io,
+            path: path,
+          );
+        }
+        if (_closed) {
+          worker.post(CloseHandle(id));
+          throw Smb2Exception(
+            'The handle was closed while it was opened again',
+            type: Smb2ErrorType.state,
+            path: path,
+          );
+        }
+        // Left open on a worker that lives, when the handle has moved on
+        // from there.
+        if (_worker.isUsable) _worker.post(CloseHandle(_id));
+        _id = id;
+        _worker = worker;
+        _identity = identity;
+        Smb2PoolHandle._finalizer
+          ..detach(this)
+          ..attach(this, _Leak(_slot, worker, id), detach: this);
+        return null;
+      } catch (e) {
+        return e;
+      } finally {
+        _reopening = null;
+      }
+    }();
+    return reopening.then((e) {
+      if (e != null) Error.throwWithStackTrace(e, StackTrace.current);
+    });
+  }
+}
+
+/// A file opened by [Smb2Pool.withFile], valid inside its callback.
 ///
-/// Lives only for the duration of the callback — the underlying
-/// handle is closed automatically when `withFile` returns.
-class Smb2File {
+/// {@category Reading and writing}
+final class Smb2File {
   final Smb2Pool _pool;
   final Smb2PoolHandle _handle;
+  final Smb2CancelToken? _cancelToken;
 
-  /// Total file size in bytes, captured at open time.
+  /// Size in bytes when the file was opened (or the `knownSize` passed to
+  /// [Smb2Pool.withFile]).
   final int size;
 
-  /// Wrap a pool-bound [handle] for the duration of a `withFile` callback.
-  Smb2File(this._pool, this._handle, this.size);
+  /// Wraps an open pool handle for the callback of [Smb2Pool.withFile].
+  @internal
+  Smb2File(this._pool, this._handle, this.size, [this._cancelToken]);
 
-  /// Read [length] bytes at [offset]. Same semantics as
-  /// [Smb2Pool.readFromHandle] — transparently reconnects on failure.
+  /// The share-relative path of the file.
+  String get path => _handle.path;
+
+  /// Reads [length] bytes at [offset]: fewer only when the file ends first.
+  /// Same as [Smb2Pool.readFromHandle], reconnecting when needed.
   Future<Uint8List> read({int offset = 0, required int length}) =>
-      _pool.readFromHandle(_handle, offset: offset, length: length);
+      _pool.readFromHandle(
+        _handle,
+        offset: offset,
+        length: length,
+        cancelToken: _cancelToken,
+      );
 }

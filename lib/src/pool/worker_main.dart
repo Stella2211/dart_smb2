@@ -2,292 +2,571 @@
 // All rights reserved.
 // Use of this source code is governed by BSD 3-Clause license that can be found in the LICENSE file.
 
-/// Worker isolate entry point. The code in this file runs *inside* a
-/// spawned isolate, owns a single [Smb2Client] connection, and services
-/// commands sent over a [ReceivePort] by the main-isolate [Worker]
-/// proxy.
+/// The worker isolate: owns one [Smb2Client] and serves the [Call]s of
+/// its [Worker] proxy in order — or, pipelined, keeps its reads and stats
+/// in flight together (pipeline.dart).
+///
+/// @docImport 'worker.dart';
 library;
 
+import 'dart:async';
+import 'dart:collection';
+import 'dart:ffi';
+import 'dart:io' show sleep;
 import 'dart:isolate';
-import 'dart:typed_data';
+import 'dart:math';
 
-import '../ffi/native_lib.dart';
+import 'package:ffi/ffi.dart';
+
+import '../ffi/allocate.dart';
+import '../ffi/wake.dart';
 import '../smb2_client.dart';
 import '../smb2_error_type.dart';
-import '../smb2_exceptions.dart';
-import 'messages.dart';
+import '../smb2_exception.dart';
+import 'file_identity.dart';
+import 'protocol.dart';
+import 'window.dart';
 
-/// Worker isolate entry function. Spawned via `Isolate.spawn` from
-/// [Worker.spawn]. Sends back either a `SendPort` (success — the command
-/// channel) or a string (failure — the error message).
-void workerMain(InitMsg init) {
-  // Re-apply the test-only path override inside this isolate (static
-  // fields don't cross the spawn boundary). No-op when production code
-  // is driving the pool.
-  if (init.testLibOverride != null) {
-    debugLibSmb2PathOverride = init.testLibOverride;
+part 'pipeline.dart';
+part 'worker_faults.dart';
+
+/// Entry point of a worker isolate. Connects, then answers [Ready] — or a
+/// [Failure] with id -1 when the connection (or loading libsmb2) fails.
+void workerMain(Init init) {
+  final replies = init.replies;
+  if (init.exitBeforeConnect) Isolate.exit();
+  if (init.neverReady) {
+    ReceivePort(); // Keeps the isolate alive, silent.
+    return;
   }
-
   final Smb2Client client;
   try {
-    client = Smb2Client.open();
+    final p = init.params;
+    client = Smb2Client();
+    replaceSession(client, init.previousSession);
     client.connect(
-      host: init.host,
-      share: init.share,
-      user: init.user,
-      password: init.password,
-      domain: init.domain,
-      timeoutSeconds: init.timeoutSeconds,
-      seal: init.seal,
-      signing: init.signing,
-      version: init.version,
+      host: p.host,
+      share: p.share,
+      user: p.user,
+      password: p.password,
+      domain: p.domain,
+      timeout: p.timeout,
+      connectTimeout: p.connectTimeout,
+      seal: p.seal,
+      signing: p.signing,
+      version: p.version,
     );
+  } on Smb2Exception catch (e) {
+    replies.send(Failure(-1, e));
+    return;
   } catch (e) {
-    // Covers both native-library load failures (Smb2Client.open) and
-    // connect failures — either way the isolate reports back over
-    // init.sendPort instead of dying uncaught, which would otherwise
-    // leave Worker.spawn's `initPort.first` awaiting forever.
-    init.sendPort.send(e.toString());
+    // libsmb2 could not be loaded, or anything else unexpected.
+    replies.send(
+      Failure(-1, Smb2Exception('Cannot start the worker: $e', cause: e)),
+    );
     return;
   }
 
-  final cmdPort = ReceivePort();
-  init.sendPort.send(cmdPort.sendPort);
+  final commands = ReceivePort();
+  final server = _Server(client, replies, commands);
+  server.interruptFd = init.interruptFd;
+  server.cancelFd = init.cancelFd;
+  if (init.wakeFd case final wakeFd?) {
+    final pipeline = Smb2Pipeline.of(client);
+    final fixed = init.readWindow;
+    final board = fixed == null ? LinkBoard(init.board) : null;
+    LaneWindow window(int max, {required bool write}) => board == null
+        ? LaneWindow.fixed(fixed!, init.subRead, maxSize: max, write: write)
+        : LaneWindow(
+            board,
+            init.line,
+            write: write,
+            maxPart: init.subRead,
+            maxSize: max,
+          );
+    final async = server.async = _Async(
+      server,
+      pipeline,
+      wakeFd,
+      read: window(pipeline.maxReadSize, write: false),
+      write: window(pipeline.maxWriteSize, write: true),
+    );
+    if (board != null) async.seed();
+  }
+  replies.send(Ready(commands.sendPort, sessionOf(client)));
+  commands.listen((Object? message) => server.handle(message! as Call));
+}
 
-  // Handle ID → opaque [Smb2Handle] map. The worker is the only owner of
-  // file handles inside this isolate.
-  final handles = <int, Smb2Handle>{};
-  int nextHandleId = 0;
+/// How long a sync worker waits for the close of a handle nobody waits for
+/// (one garbage collected, or opened by a cancelled call), and then for the
+/// echo that tells whether the line is dead.
+const _unawaitedCloseSeconds = 5;
 
-  // Test-only fault injection. Production code never uses these knobs;
-  // the integration suite uses them to make connection-failure and
-  // reconnect scenarios deterministic, without a real network drop.
-  //
-  // * `injectFailureCount > 0` makes the next N non-`__inject_*` commands
-  //   reply with `ErrorMsg` of type `connection`, so callers exercise the
-  //   pool's auto-reconnect path without needing a real network drop.
-  // * `injectHangNext` makes the next non-`__inject_*` command never
-  //   reply at all — the worker silently swallows it. Used to test that
-  //   killing an isolate with a pending send doesn't leak a hung Future.
-  int injectFailureCount = 0;
-  bool injectHangNext = false;
-  // `__inject_readhandle_zero_next`: makes the next `readHandle` reply
-  // with an empty Uint8List instead of calling `client.readHandle`, to
-  // simulate a server returning 0 bytes mid-stream (truncated file).
-  bool injectReadHandleZeroNext = false;
+final class _Server {
+  final Smb2Client client;
+  final SendPort replies;
+  final ReceivePort commands;
+  final Map<int, Smb2Handle> handles = {};
+  int nextHandle = 1;
 
-  cmdPort.listen((Object? message) {
-    if (message is! RequestMsg) return;
-    final cmd = message.cmd;
-    final msg = message.args;
-    final replyTo = message.replyTo;
-    final requestId = message.id;
-    // Every reply is tagged with the request id: the main isolate shares
-    // one reply port across all in-flight requests of this worker.
-    // Fire-and-forget requests (replyTo == null) get no reply at all.
-    void reply(Object? value) => replyTo?.send(ReplyMsg(requestId, value));
+  /// The faults the tests ask for, with the [Injection] requests.
+  late final _Faults faults = _Faults(this);
 
-    // Apply pending fault injection BEFORE the normal switch, unless the
-    // command itself is an injection knob (those always run).
-    if (!cmd.startsWith('__inject_')) {
-      if (injectHangNext) {
-        injectHangNext = false;
-        // Intentionally never reply — the test verifies that the main
-        // isolate notices the worker dies and rejects pending sends.
-        return;
+  /// The async side of a pipelined worker; null when it serves every call
+  /// in turn.
+  _Async? async;
+
+  _Server(this.client, this.replies, this.commands);
+
+  /// What interrupts a call of this sync worker ([Init.interruptFd]);
+  /// null for a pipelined one.
+  int? interruptFd;
+
+  /// Where the pool writes the ids of the calls it cancels
+  /// ([Init.cancelFd]), and those read from it of calls not served yet.
+  int? cancelFd;
+  final Set<int> _cancelled = {};
+
+  /// The calls skipped, cancelled before they started.
+  int skipped = 0;
+
+  /// Whether [c] was cancelled before it started: the calls come in the
+  /// order of their ids, so the ids up to its own are dropped once read.
+  bool _cancelledBefore(Call c) {
+    final fd = cancelFd;
+    if (fd == null || c.id == 0) return false;
+    _cancelled.addAll(WakeChannel.readTokens(fd));
+    if (_cancelled.isEmpty) return false;
+    final hit = _cancelled.contains(c.id);
+    _cancelled.removeWhere((id) => id <= c.id);
+    return hit;
+  }
+
+  /// The call being served.
+  int _serving = 0;
+
+  /// Whether the call being served was cancelled meanwhile.
+  bool _cancelledMeanwhile() {
+    final fd = cancelFd;
+    if (fd == null || _serving == 0) return false;
+    _cancelled.addAll(WakeChannel.readTokens(fd));
+    return _cancelled.contains(_serving);
+  }
+
+  /// The calls a cancellation interrupts, freeing the worker at once (see
+  /// [abortable]). Not the writes of whole files, which stop between two
+  /// requests: the server may still carry out one on its way, over what a
+  /// later call writes, so the pool has to know when it is done.
+  static bool _interruptible(Request<Object?> r) =>
+      abortable(r) && r is! WriteFile && r is! WriteRange;
+
+  void handle(Call c) {
+    final r = c.request;
+    if (faults.intercept(c)) return;
+    if (lineLost case final e? when _refusedOnceLost(r)) {
+      _fail(c, e);
+      return;
+    }
+    if (r is! Injection && r is! Close && _cancelledBefore(c)) {
+      // Its caller has a cancelled error already: nothing to send but the
+      // reply that frees what the request holds.
+      skipped++;
+      _fail(
+        c,
+        const Smb2Exception(
+          'Cancelled before it started',
+          type: Smb2ErrorType.cancelled,
+        ),
+      );
+      return;
+    }
+    final async = this.async;
+    _serving = c.id;
+    try {
+      if (async == null && c.id == 0 && r is CloseHandle) {
+        final h = handles.remove(r.id);
+        if (h != null) closeUnawaited(client, h, _unawaitedCloseSeconds);
+      } else if (async == null || !async.serve(c)) {
+        final fd = interruptFd;
+        final value = fd != null && c.id != 0 && _interruptible(r)
+            ? interruptible(client, fd, c.id, () => _run(r, c.buffer))
+            : _run(r, c.buffer);
+        if (faults.loseReply(r)) {
+          throw const Smb2Exception(
+            'Injected loss of the reply',
+            type: Smb2ErrorType.connection,
+          );
+        }
+        if (c.id != 0) replies.send(Reply(c.id, value));
       }
-      if (injectFailureCount > 0) {
-        injectFailureCount--;
-        reply(
-          ErrorMsg(
-            'Injected connection failure',
-            null,
-            Smb2ErrorType.connection.index,
+    } on Smb2Exception catch (e) {
+      _fail(c, e);
+    } catch (e) {
+      _fail(c, Smb2Exception('Unexpected worker error: $e', cause: e));
+    }
+    // A sync call served the async requests too: send what they freed. Not
+    // in a finally: an isolate being killed unwinds through it, and settle
+    // calls into libsmb2, whose callbacks the VM refuses to run then.
+    async?.settle();
+    if (r is Close) commands.close();
+  }
+
+  void _reply(Call c, Object? value) {
+    if (c.id != 0) replies.send(Reply(c.id, value));
+  }
+
+  /// The network failure of a call. The pool replaces the worker for it
+  /// and repeats the call, so those queued behind are refused, not run: one
+  /// that the old line still answered, as after a call that only timed out,
+  /// would be undone by the repeat of the call before it.
+  Smb2Exception? lineLost;
+
+  /// Whether [r] is refused once the line is lost. A pipelined worker
+  /// answers the closes itself, as when the connection breaks.
+  bool _refusedOnceLost(Request<Object?> r) => switch (r) {
+    Injection() || Close() || AbortCall() => false,
+    CloseHandle() => async == null,
+    _ => true,
+  };
+
+  void _fail(Call c, Smb2Exception e) {
+    if (e.isNetworkFailure) lineLost ??= e;
+    if (c.id != 0) replies.send(Failure(c.id, e));
+  }
+
+  Smb2Handle _handle(int id, String what) {
+    final h = handles[id];
+    if (h == null) {
+      throw Smb2Exception('$what: unknown handle', type: Smb2ErrorType.state);
+    }
+    return h;
+  }
+
+  Opened _keep(Smb2Handle h) {
+    final id = nextHandle++;
+    handles[id] = h;
+    return Opened(id, identityOf(h));
+  }
+
+  /// Serves [r], with the native [buffer] of a write, which stays the main
+  /// isolate's: it frees it on the reply. Sends each family of requests to
+  /// its own handler.
+  Object? _run(Request<Object?> r, int? buffer) => switch (r) {
+    ListDirectory() ||
+    ListDirectoryIds() ||
+    Stat() ||
+    StatVfs() ||
+    Readlink() ||
+    Mkdir() ||
+    Rmdir() ||
+    DeleteFile() ||
+    Rename() ||
+    Link() ||
+    Symlink() ||
+    Truncate() ||
+    SetFileTimes() => _paths(r),
+    final Batch b =>
+      faults.refuses(b)
+          ? _none(b)
+          : _batchCall(b).run(client, window: b.paths.length),
+    Open() ||
+    OpenRead() ||
+    OpenWrite() ||
+    ReadHandle() ||
+    ReadHandleInto() ||
+    WriteHandle() ||
+    FsyncHandle() ||
+    FtruncateHandle() ||
+    CloseHandle() => _handles(r, buffer),
+    ReadFile() ||
+    ReadRange() ||
+    WriteFile() ||
+    CreateFile() ||
+    WriteRange() => _files(r, buffer),
+    OpenCopy() || CopyChunks() => _copy(r),
+    Echo() || Probe() || Close() || AbortCall() => _control(r),
+    final Injection i => faults.serve(i),
+  };
+
+  static BatchCall _batchCall(Batch b) => switch (b.kind) {
+    BatchKind.delete => BatchCall.delete(b.paths),
+    BatchKind.rmdir => BatchCall.rmdir(b.paths),
+    BatchKind.mkdir => BatchCall.mkdir(b.paths),
+    BatchKind.copy => BatchCall.copy(
+      b.paths,
+      b.parts,
+      b.targets,
+      overwrite: b.overwrite,
+    ),
+  };
+
+  /// The answer to [b] when none of it was done.
+  static List<int> _none(Batch b) => [
+    for (var i = 0; i < b.paths.length; i++) i,
+  ];
+
+  /// The calls on a path: the metadata, and the changes made without a
+  /// handle.
+  Object? _paths(Request<Object?> r) {
+    switch (r) {
+      case ListDirectory(:final path):
+        return client.listDirectory(path);
+      case ListDirectoryIds(:final path):
+        return listDirectoryIds(client, path);
+      case Stat(:final path):
+        return client.stat(path);
+      case StatVfs(:final path):
+        return client.statvfs(path);
+      case Readlink(:final path):
+        return client.readlink(path);
+      case Mkdir(:final path):
+        client.mkdir(path);
+      case Rmdir(:final path):
+        client.rmdir(path);
+      case DeleteFile(:final path):
+        client.deleteFile(path);
+      case Rename(:final oldPath, :final newPath, :final overwrite):
+        client.rename(oldPath, newPath, overwrite: overwrite);
+      case Link(:final existingPath, :final newPath):
+        client.link(existingPath, newPath);
+      case Symlink(:final target, :final linkPath, :final directory):
+        client.symlink(target, linkPath, directory: directory);
+      case Truncate(:final path, :final length):
+        client.truncate(path, length);
+      case SetFileTimes(:final path, :final modifiedUs, :final accessedUs):
+        client.setFileTimes(
+          path,
+          modified: _time(modifiedUs),
+          accessed: _time(accessedUs),
+        );
+      default:
+        throw _misrouted(r);
+    }
+    return null;
+  }
+
+  /// The calls on a handle the worker keeps.
+  Object? _handles(Request<Object?> r, int? buffer) {
+    switch (r) {
+      case Open(:final path):
+        return _keep(client.openFile(path));
+      case OpenRead(:final path, :final offset, :final length):
+        final (h, address, n, _) = openReadNative(
+          client,
+          path,
+          offset: offset,
+          length: length,
+        );
+        // A short read cuts the bytes the open brought, as it does those of
+        // a handle read asked for as far as the file goes.
+        return (_keep(h), NativeBytes(address, faults.readLength(n)));
+      case OpenWrite(
+        :final path,
+        :final truncate,
+        :final temporary,
+        :final create,
+      ):
+        return _keep(
+          create
+              ? temporary
+                    ? openTemporaryWrite(client, path, truncate: truncate)
+                    : client.openFileWrite(path, truncate: truncate)
+              : openWriteAgain(client, path, temporary: temporary),
+        );
+      case ReadHandle(:final id, :final offset, :final length):
+        final h = _handle(id, 'Read');
+        if (faults.emptyRead()) return const NativeBytes(0, 0);
+        return _bytes(
+          client.readNative(
+            h,
+            offset: offset,
+            length: faults.readLength(length),
           ),
         );
-        return;
+      case ReadHandleInto(:final id, :final offset, :final length):
+        final h = _handle(id, 'Read');
+        if (faults.emptyRead()) return 0;
+        return readNativeInto(
+          client,
+          h,
+          buffer!,
+          offset: offset,
+          length: faults.readLength(length),
+        );
+      case WriteHandle(:final id, :final length, :final offset):
+        client.writeNative(
+          _handle(id, 'Write'),
+          buffer!,
+          length,
+          offset: offset,
+        );
+      case FsyncHandle(:final id):
+        client.fsyncHandle(_handle(id, 'Fsync'));
+      case FtruncateHandle(:final id, :final length):
+        client.ftruncateHandle(_handle(id, 'Ftruncate'), length);
+      case CloseHandle(:final id, :final reports):
+        final h = handles.remove(id);
+        if (h == null) break;
+        reports ? closeWritten(client, h) : client.closeHandle(h);
+      default:
+        throw _misrouted(r);
+    }
+    return null;
+  }
+
+  /// The whole-file calls: one request when one carries the file, else an
+  /// open, the transfer and a close.
+  Object? _files(Request<Object?> r, int? buffer) {
+    switch (r) {
+      case ReadFile(:final path):
+        return _bytes(readFileNative(client, path));
+      case ReadRange(:final path, :final offset, :final length):
+        return _readRange(path, offset, length);
+      case WriteFile(:final path, :final length):
+        _write(path, buffer!, length, truncate: true);
+      case CreateFile(:final path, :final length):
+        return createFileOnce(client, path, buffer!, length);
+      case WriteRange(:final path, :final length, :final offset):
+        _write(path, buffer!, length, offset: offset);
+      default:
+        throw _misrouted(r);
+    }
+    return null;
+  }
+
+  NativeBytes _readRange(String path, int offset, int length) {
+    // One request when one read carries it; a negative length is left to
+    // readNative, which rejects it.
+    if (length < 0) {
+      // readNative rejects it, as it rejects a negative offset.
+      final (h, _) = client.openFileWithSize(path);
+      try {
+        return _bytes(client.readNative(h, offset: offset, length: length));
+      } finally {
+        client.closeHandle(h);
       }
     }
+    if (length > 0) {
+      final once = readFileOnce(client, path, offset: offset, length: length);
+      if (once != null) return NativeBytes(once.$1, once.$2);
+    }
+    // The open brings the first part, and no read goes past the size it
+    // gave: one more would only learn that the file ends.
+    return _bytes(
+      readOpenedNative(
+        client,
+        path,
+        offset: offset,
+        length: length,
+        compound: !lastCompoundStoppedOnLink,
+      ),
+    );
+  }
 
+  /// A [WriteFile] (with [truncate]) or a [WriteRange] (at [offset]),
+  /// stopped before its next request when its caller gives up.
+  void _write(
+    String path,
+    int buffer,
+    int length, {
+    bool truncate = false,
+    int offset = 0,
+  }) {
+    final once = writeFileOnce(
+      client,
+      path,
+      buffer,
+      length,
+      offset: offset,
+      truncate: truncate,
+    );
+    if (once) return;
+    final h = client.openFileWrite(path, truncate: truncate);
     try {
-      switch (cmd) {
-        // ── Test-only fault injection commands ────────────────────────
-        case '__inject_fail_next_n':
-          injectFailureCount = msg['count'] as int;
-          reply(true);
-          return;
-        case '__inject_hang':
-          injectHangNext = true;
-          reply(true);
-          return;
-        case '__inject_readhandle_zero_next':
-          injectReadHandleZeroNext = true;
-          reply(true);
-          return;
-
-        case 'listDir':
-          reply(client.listDirectory(msg['path'] as String));
-        case 'listShares':
-          reply(
-            client.listShares(
-              host: msg['host'] as String,
-              user: msg['user'] as String?,
-              password: msg['password'] as String?,
-              domain: msg['domain'] as String?,
-            ),
-          );
-        case 'readRange':
-          final rangeData = client.readFileRange(
-            msg['path'] as String,
-            offset: msg['offset'] as int? ?? 0,
-            length: msg['length'] as int,
-          );
-          reply(TransferableTypedData.fromList([rangeData]));
-        case 'readFile':
-          final fileData = client.readFile(msg['path'] as String);
-          reply(TransferableTypedData.fromList([fileData]));
-        case 'stat':
-          reply(client.stat(msg['path'] as String));
-        case 'fileSize':
-          reply(client.fileSize(msg['path'] as String));
-
-        case 'echo':
-          client.echo();
-          reply(true);
-        case 'statvfs':
-          reply(client.statvfs(msg['path'] as String));
-        case 'readlink':
-          reply(client.readlink(msg['path'] as String));
-        case 'fsync':
-          final fhSync = handles[msg['handleId'] as int];
-          if (fhSync == null) {
-            reply(ErrorMsg('Invalid handle'));
-            return;
-          }
-          client.fsync(fhSync);
-          reply(true);
-        case 'ftruncate':
-          final fhTrunc = handles[msg['handleId'] as int];
-          if (fhTrunc == null) {
-            reply(ErrorMsg('Invalid handle'));
-            return;
-          }
-          client.ftruncate(fhTrunc, msg['length'] as int);
-          reply(true);
-
-        // ── Write commands ────────────────────────────────────────────
-        case 'writeRange':
-          final writeRangeData = (msg['data'] as TransferableTypedData)
-              .materialize()
-              .asUint8List();
-          client.writeFileRange(
-            msg['path'] as String,
-            writeRangeData,
-            offset: msg['offset'] as int? ?? 0,
-          );
-          reply(true);
-        case 'writeFile':
-          final writeFileData = (msg['data'] as TransferableTypedData)
-              .materialize()
-              .asUint8List();
-          client.writeFile(msg['path'] as String, writeFileData);
-          reply(true);
-        case 'deleteFile':
-          client.deleteFile(msg['path'] as String);
-          reply(true);
-        case 'mkdir':
-          client.mkdir(msg['path'] as String);
-          reply(true);
-        case 'rmdir':
-          client.rmdir(msg['path'] as String);
-          reply(true);
-        case 'rename':
-          client.rename(msg['oldPath'] as String, msg['newPath'] as String);
-          reply(true);
-        case 'truncate':
-          client.truncate(msg['path'] as String, msg['length'] as int);
-          reply(true);
-
-        // ── File handle commands ──────────────────────────────────────
-        case 'openFile':
-          final fh = client.openFileHandle(msg['path'] as String);
-          final id = nextHandleId++;
-          handles[id] = fh;
-          reply(id);
-        case 'openFileWithSize':
-          final (fh, size) = client.openFileWithSize(msg['path'] as String);
-          final id = nextHandleId++;
-          handles[id] = fh;
-          reply([id, size]);
-        case 'readHandle':
-          final fh = handles[msg['handleId'] as int];
-          if (fh == null) {
-            reply(ErrorMsg('Invalid handle'));
-            return;
-          }
-          if (injectReadHandleZeroNext) {
-            injectReadHandleZeroNext = false;
-            reply(TransferableTypedData.fromList([Uint8List(0)]));
-            return;
-          }
-          final handleData = client.readHandle(
-            fh,
-            offset: msg['offset'] as int? ?? 0,
-            length: msg['length'] as int,
-          );
-          // One copy either way: `fromList` copies into a transferable
-          // buffer that the main isolate materializes without copying,
-          // whereas sending the Uint8List itself would be copied by the
-          // message serializer instead. Keeping the explicit copy also
-          // makes it safe for Smb2Client to hand back views into a reused
-          // native read buffer.
-          reply(TransferableTypedData.fromList([handleData]));
-        case 'openFileWrite':
-          final fh = client.openFileHandleWrite(msg['path'] as String);
-          final id = nextHandleId++;
-          handles[id] = fh;
-          reply(id);
-        case 'writeHandle':
-          final fh = handles[msg['handleId'] as int];
-          if (fh == null) {
-            reply(ErrorMsg('Invalid handle'));
-            return;
-          }
-          final writeHandleData = (msg['data'] as TransferableTypedData)
-              .materialize()
-              .asUint8List();
-          client.writeHandle(
-            fh,
-            writeHandleData,
-            offset: msg['offset'] as int? ?? 0,
-          );
-          reply(true);
-        case 'closeHandle':
-          final id = msg['handleId'] as int;
-          final fh = handles.remove(id);
-          if (fh != null) client.closeHandle(fh);
-          reply(true);
-
-        case 'close':
-          // Do not issue network CLOSE requests one by one here. Under loss,
-          // one such request can block teardown and a main-isolate timeout
-          // must never kill this isolate while a native callback is pending.
-          // abort() closes the native context locally and makes callbacks
-          // safe before acknowledging the worker shutdown.
-          handles.clear();
-          try {
-            client.abort();
-            reply(true);
-          } finally {
-            cmdPort.close();
-          }
-      }
-    } catch (e) {
-      if (e is Smb2Exception) {
-        reply(ErrorMsg(e.message, e.errorCode, e.type.index));
-      } else {
-        reply(ErrorMsg(e.toString()));
-      }
+      client.writeNative(
+        h,
+        buffer,
+        length,
+        offset: offset,
+        stop: _cancelledMeanwhile,
+      );
+    } catch (_) {
+      client.closeHandle(h);
+      rethrow;
     }
-  });
+    closeWritten(client, h);
+  }
+
+  /// The server-side copy: the two handles, then the chunks.
+  Object? _copy(Request<Object?> r) {
+    switch (r) {
+      case OpenCopy(:final source, :final target):
+        final from = client.openFile(source);
+        final Smb2Handle to;
+        try {
+          to = openTemporaryWrite(client, target, truncate: true);
+        } catch (_) {
+          client.closeHandle(from);
+          rethrow;
+        }
+        return (_keep(from), _keep(to));
+      case CopyChunks(
+        :final source,
+        :final target,
+        :final offset,
+        :final length,
+      ):
+        faults.checkCopy();
+        return copyChunks(
+          client,
+          _handle(source, 'Copy'),
+          _handle(target, 'Copy'),
+          offset: offset,
+          length: length,
+        );
+      default:
+        throw _misrouted(r);
+    }
+  }
+
+  /// The connection itself.
+  Object? _control(Request<Object?> r) {
+    switch (r) {
+      case Echo():
+        client.echo();
+      case Probe(:final seconds, :final patient):
+        echoWithin(client, seconds, patient: patient);
+      case Close(logoff: true):
+        // A handle must not close under a read in flight.
+        async?.drain();
+        handles.clear();
+        client.disconnect();
+      case Close():
+        // The calls in flight fail with the line, not with their handles.
+        async?.lose(
+          lineLost ??
+              const Smb2Exception(
+                'The connection was given up',
+                type: Smb2ErrorType.connection,
+              ),
+        );
+        handles.clear();
+        dropConnection(client);
+      case AbortCall():
+        // Only a pipelined worker holds calls it has not sent.
+        break;
+      default:
+        throw _misrouted(r);
+    }
+    return null;
+  }
 }
+
+/// A request [_Server._run] sent to the wrong family's handler: a bug.
+StateError _misrouted(Request<Object?> r) =>
+    StateError('${r.runtimeType} sent to the wrong handler');
+
+DateTime? _time(int? us) =>
+    us == null ? null : DateTime.fromMicrosecondsSinceEpoch(us, isUtc: true);
+
+NativeBytes _bytes((int, int) read) => NativeBytes(read.$1, read.$2);

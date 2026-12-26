@@ -1,0 +1,281 @@
+// Copyright © 2026 & onwards, Alessandro Di Ronza <ales.drnz@gmail.com>.
+// All rights reserved.
+// Use of this source code is governed by BSD 3-Clause license that can be found in the LICENSE file.
+
+/// The window the pipelined workers of a pool share: driven here through a
+/// simulated link and a fake clock, so every step is exact.
+library;
+
+import 'dart:math';
+
+// ignore: implementation_imports, the window is package-internal
+import 'package:dart_smb2/src/pool/protocol.dart';
+// ignore: implementation_imports, the window is package-internal
+import 'package:dart_smb2/src/pool/window.dart';
+import 'package:test/test.dart';
+
+const _kib = 1024;
+const _mib = 1024 * 1024;
+
+/// A link of [bytesPerSecond] with a round trip of [rtt] microseconds, whose
+/// queue is one for every line, and a pool of [lines] pipelined workers that
+/// all have more to read than their window lets them.
+final class Sim {
+  double bytesPerSecond;
+  int rtt;
+  final int lines;
+
+  int now = 1000000;
+  late final int address = LinkBoard.allocate(lines);
+  late final LinkBoard board = LinkBoard(address, clock: () => now);
+  late final List<LaneWindow> lanes = [
+    for (var i = 0; i < lines; i++) LaneWindow(board, i, write: false),
+  ];
+  late final List<int> inFlight = List.filled(lines, 0);
+
+  /// (when, what): the replies on their way.
+  final List<(int, void Function())> _events = [];
+
+  /// When the link has sent what is queued so far.
+  int _free = 0;
+  int delivered = 0;
+
+  /// What each echo took.
+  final List<int> echoes = [];
+
+  Sim(this.bytesPerSecond, this.rtt, {this.lines = 4});
+
+  void _send(int bytes, void Function() back) {
+    final start = max(now + rtt ~/ 2, _free);
+    _free = start + (bytes * 1e6 / bytesPerSecond).round();
+    _events.add((_free + rtt - rtt ~/ 2, back));
+  }
+
+  void _refill(int i) {
+    while (true) {
+      final room = lanes[i].room;
+      if (inFlight[i] > 0 && inFlight[i] + room.part > room.window) {
+        board.limited(write: false);
+        return;
+      }
+      final n = room.part;
+      inFlight[i] += n;
+      _send(n, () {
+        inFlight[i] -= n;
+        delivered += n;
+        board.active(i, write: false);
+        _probe();
+        _refill(i);
+      });
+    }
+  }
+
+  void _probe() {
+    final at = board.takeProbe();
+    if (at == null) return;
+    _send(0, () {
+      echoes.add(now - at);
+      board.echoed(at);
+    });
+  }
+
+  void start() {
+    board.quiet(rtt);
+    for (var i = 0; i < lines; i++) {
+      board.starting(i, write: false);
+      _refill(i);
+    }
+  }
+
+  /// Runs for [micros] and returns the part of the link it filled and the
+  /// median of what the echoes took.
+  (double, int) run(int micros) {
+    final end = now + micros;
+    final before = delivered;
+    echoes.clear();
+    while (true) {
+      var next = 0;
+      for (var i = 1; i < _events.length; i++) {
+        if (_events[i].$1 < _events[next].$1) next = i;
+      }
+      if (_events.isEmpty || _events[next].$1 > end) break;
+      final (at, back) = _events.removeAt(next);
+      now = max(now, at);
+      back();
+    }
+    now = end;
+    final sorted = [...echoes]..sort();
+    return (
+      (delivered - before) / (bytesPerSecond * micros / 1e6),
+      sorted.isEmpty ? 0 : sorted[sorted.length ~/ 2],
+    );
+  }
+}
+
+void main() {
+  // The links of benchmark/netem, and a 10 Gbit one.
+  for (final (name, rate, rtt) in const [
+    ('10 Gbit, 0.1 ms', 1.2e9, 100),
+    ('1 Gbit, 0.5 ms', 120e6, 500),
+    ('300 Mbit, 5 ms', 36e6, 5000),
+    ('100 Mbit, 20 ms', 12e6, 20000),
+    ('1 Gbit, 20 ms', 120e6, 20000),
+  ]) {
+    for (final lines in const [1, 4]) {
+      test('$name, $lines at once: full, with a short wait', () {
+        final sim = Sim(rate, rtt, lines: lines)..start();
+        sim.run(2000000);
+        final (filled, wait) = sim.run(3000000);
+        expect(filled, greaterThan(0.95));
+        // The target, and as much again for the swing around it.
+        expect(wait, lessThan(rtt + max(2 * 4000, rtt)));
+      });
+    }
+  }
+
+  test('a slow link gets little more than the smallest window', () {
+    final sim = Sim(2.5e6, 10000)..start();
+    sim.run(3000000);
+    final (filled, wait) = sim.run(3000000);
+    expect(filled, greaterThan(0.95));
+    // The smallest, 128 KiB, is 52 ms of this link: twice that at most.
+    expect(sim.board.window(write: false), lessThan(256 * _kib));
+    expect(wait, lessThan(105000));
+  });
+
+  test('a link that gets slower shrinks the window, and back', () {
+    final sim = Sim(120e6, 500)..start();
+    sim.run(2000000);
+    final fast = sim.board.window(write: false);
+    sim.bytesPerSecond = 12e6;
+    sim.run(4000000);
+    expect(sim.board.window(write: false), lessThan(fast ~/ 2));
+    sim.bytesPerSecond = 120e6;
+    sim.run(2000000);
+    final (filled, _) = sim.run(1000000);
+    expect(filled, greaterThan(0.95));
+  });
+
+  test('a longer route is learned, and the link stays full', () {
+    final sim = Sim(12e6, 2000)..start();
+    sim.run(2000000);
+    sim.rtt = 60000;
+    sim.run(6000000);
+    expect(sim.board.roundTrip, greaterThan(30000));
+    final (filled, _) = sim.run(3000000);
+    expect(filled, greaterThan(0.9));
+    // And a shorter one, once the longer is looked at again.
+    sim.rtt = 2000;
+    sim.run(33000000);
+    final (still, wait) = sim.run(3000000);
+    expect(still, greaterThan(0.95));
+    expect(wait, lessThan(20000));
+  });
+
+  test('the window stays within its limit', () {
+    final sim = Sim(1.2e9, 200000, lines: 1)..start();
+    sim.run(20000000);
+    expect(sim.board.window(write: false), pipelineMaxWindow);
+  });
+
+  group('the board', () {
+    late int now;
+    late LinkBoard board;
+
+    setUp(() {
+      now = 1000000;
+      board = LinkBoard(LinkBoard.allocate(4), clock: () => now);
+    });
+
+    test('splits the window among the lines that move bytes that way', () {
+      final lane = LaneWindow(board, 0, write: false);
+      expect(lane.room, (window: 256 * _kib, part: 32 * _kib));
+      for (var i = 0; i < 4; i++) {
+        board.active(i, write: false);
+      }
+      expect(lane.room, (window: 64 * _kib, part: 32 * _kib));
+      // The writes have a window of their own.
+      expect(LaneWindow(board, 0, write: true).room.window, 256 * _kib);
+      // One that stopped gives its part back.
+      now += 300000;
+      board.active(0, write: false);
+      expect(lane.room.window, 256 * _kib);
+    });
+
+    test('lets one echo out at a time, and gives up on one that is lost', () {
+      final first = board.takeProbe();
+      expect(first, now);
+      now += 10000;
+      expect(board.takeProbe(), isNull);
+      now += 2000000;
+      final second = board.takeProbe();
+      expect(second, now);
+      // The first one back at last does not end the second.
+      board.echoed(first!, ok: false);
+      now += 10000;
+      expect(board.takeProbe(), isNull);
+      board.echoed(second!, ok: false);
+      expect(board.takeProbe(), now);
+    });
+
+    test('one slow echo alone does not shrink the window', () {
+      board
+        ..quiet(500)
+        ..active(0, write: false);
+      void echo(int took) {
+        now += 5000;
+        final at = board.takeProbe()!;
+        now += took;
+        board
+          ..active(0, write: false)
+          ..echoed(at);
+      }
+
+      echo(600);
+      final before = board.window(write: false);
+      echo(50000);
+      expect(board.window(write: false), before);
+      echo(50000);
+      expect(board.window(write: false), lessThan(before));
+      expect(board.window(write: true), 256 * _kib);
+    });
+
+    test('forgets the link after a long pause of every line', () {
+      board
+        ..quiet(500)
+        ..starting(0, write: false);
+      now += 9000000;
+      board.starting(1, write: false);
+      expect(board.roundTrip, 500);
+      now += 11000000;
+      board.starting(0, write: false);
+      expect(board.roundTrip, 0);
+    });
+
+    test('is used again once given back, as new', () {
+      final a = LinkBoard.allocate(2);
+      LinkBoard(a, clock: () => now).quiet(77);
+      LinkBoard.giveBack(a);
+      final b = LinkBoard.allocate(3);
+      expect(b, a);
+      expect(LinkBoard(b, clock: () => now).roundTrip, 0);
+    });
+  });
+
+  test('a request is no larger than the server takes, a fixed window '
+      'does not move', () {
+    final board = LinkBoard(LinkBoard.allocate(1), clock: () => 5000000);
+    expect(
+      LaneWindow(board, 0, write: false, maxSize: 20 * _kib).room.part,
+      20 * _kib,
+    );
+    expect(
+      LaneWindow.fixed(_mib, 256 * _kib, write: true, maxSize: 64 * _kib).room,
+      (window: _mib, part: 64 * _kib),
+    );
+    expect(LaneWindow.fixed(_kib, 256 * _kib, write: true).room, (
+      window: 256 * _kib,
+      part: 256 * _kib,
+    ));
+  });
+}

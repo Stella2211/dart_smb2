@@ -2,17 +2,20 @@
 #
 # Bring up:
 #   docker compose --env-file .env.test up -d --wait
-# Tear down (keep data on disk):
+# Tear down (the share's files stay in ./volumes/share, a bind mount):
 #   docker compose down
-# Tear down + wipe the share data:
-#   docker compose down -v
+# Wipe the share's files as well:
+#   docker compose down && rm -rf volumes
 #
-# The selected host port is bound to 127.0.0.1 only so the test server is not
-# reachable from the LAN. Use `.env.test.1445` when host port 445 is occupied.
+# Port 445 is bound to 127.0.0.1 only so the test server is not reachable
+# from the LAN. If your dev machine has macOS File Sharing enabled (or any
+# other SMB server on 445), either turn it off or bump SMB2_HOST_PORT in
+# `.env.test` to a free port.
 
 services:
   samba:
-    image: ghcr.io/servercontainers/samba:latest
+    # Pinned by digest, so every run tests against the same Samba.
+    image: ghcr.io/servercontainers/samba@sha256:f4b569b4557c46b06bc05a0602e8d72173b973143b292ae785d60612111176e4
     container_name: dart-smb2-test
     restart: "no"
     ports:
@@ -24,15 +27,28 @@ services:
       # variable names, only values), so changing it requires editing both
       # files in sync.
       ACCOUNT_testuser: "${SMB2_PASS}"
-      UID_testuser: "1000"
+      # bootstrap.dart passes the calling user's uid, so the account owns
+      # the bind-mounted share like the host user does (1000 by default).
+      UID_testuser: "${SMB2_UID:-1000}"
       GROUPS_testuser: "users"
+      # A second account whose password is empty, for the logons with
+      # `password: ''`. The image takes a smbpasswd line in place of a
+      # password: the NT hash is MD4 of the empty password. No spaces in
+      # the flags, since the image splits its environment on them, and a
+      # last-change time that is not 0, which would mean "must change".
+      ACCOUNT_nopass: "nopass:0:XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX:31D6CFE0D16AE931B73C59D7E0C089C0:[U]:LCT-60000000:"
+      # A uid of its own: the image adds nopass before testuser, and without
+      # one it takes the first free uid, 1000, which testuser asks for on a
+      # host whose user is 1000 (testuser is then never created). The share
+      # forces testuser, so this uid owns nothing.
+      UID_nopass: "61000"
 
       # Share config — full smb.conf section. The image picks up any env var
       # matching SAMBA_VOLUME_CONFIG_<name> and writes it into smb.conf.
       SAMBA_VOLUME_CONFIG_public: |
         [${SMB2_SHARE}]
             path = /shares/public
-            valid users = testuser
+            valid users = testuser nopass
             writable = yes
             read only = no
             browseable = yes
@@ -43,6 +59,16 @@ services:
             # Clear the macOS-compat VFS chain inherited from globals
             # (catia/fruit/streams_xattr) — fruit rewrites SMB2 CREATE
             # options and confuses libsmb2 with STATUS_NOT_SUPPORTED.
+            vfs objects =
+      # The same directory for guests, read only: an unknown user, whom
+      # Samba's default `map to guest = Bad User` makes a guest, reaches it.
+      SAMBA_VOLUME_CONFIG_guest: |
+        [guest]
+            path = /shares/public
+            read only = yes
+            browseable = yes
+            guest ok = yes
+            force user = testuser
             vfs objects =
     volumes:
       - ./volumes/share:/shares/public

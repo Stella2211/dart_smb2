@@ -1,11 +1,4 @@
-# Multi-platform CI:
-#   * static analysis + formatting
-#   * unit tests on Linux / macOS / Windows
-#   * full integration suite on Linux against a Samba container, running on
-#     a vanilla libsmb2 built from the third_party/libsmb2 submodule
-#   * ffigen smoke test on macOS against a freshly built vanilla xcframework
-#   * example app builds for android / ios / macos / linux / windows
-name: ci
+name: CI
 
 on:
   push:
@@ -13,134 +6,168 @@ on:
   pull_request:
   workflow_dispatch:
 
-jobs:
-  analyze:
-    name: Analyze + format
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: subosito/flutter-action@v2.23.0
-        with:
-          channel: stable
-          cache: true
-      - run: flutter pub get
-      - run: dart format --output=none --set-exit-if-changed lib test tool
-      - run: dart analyze --fatal-infos
+permissions:
+  contents: read
 
+env:
+  FLUTTER_VERSION: '3.50.4'
+
+jobs:
   test:
-    name: Unit tests (${{ matrix.os }})
+    name: Dart tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-14, windows-2022]
-    runs-on: ${{ matrix.os }}
+        os: [ubuntu-24.04, macos-26, windows-2025]
     steps:
-      - uses: actions/checkout@v7
-      - uses: subosito/flutter-action@v2.23.0
-        with:
-          channel: stable
-          cache: true
-      - run: flutter pub get
-      # Unit suites only — test/integration requires the Samba bootstrap
-      # (covered by the integration-linux job) and fails to load without it.
-      - run: dart test test/smb2_error_type_test.dart test/smb2_types_test.dart test/ffigen_smoke_test.dart test/pool_connect_args_test.dart test/io_pipeline_test.dart
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
+      - run: dart pub get
+      - run: dart analyze --fatal-infos
+        if: runner.os == 'Linux'
+      - run: dart format --output=none --set-exit-if-changed lib test example hook tool test_app/lib test_app/integration_test test_app/test_driver
+        if: runner.os == 'Linux'
+      - run: dart test test/unit test/packaging
 
-  integration-linux:
-    name: Integration tests vs Samba (vanilla libsmb2)
+  integration:
+    name: Samba (${{ matrix.mode }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [integration, pipelined]
     steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: true
-      - name: Install toolchain
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq cmake gcc binutils
-      - name: Build vanilla libsmb2 for the host
-        run: ./tool/native/build-linux.sh
-      - name: Build lifecycle helper
-        run: |
-          cmake -S src -B build/native/lifecycle -DCMAKE_BUILD_TYPE=Release
-          cmake --build build/native/lifecycle --parallel 2
-          test -f build/native/lifecycle/libdart_smb2_lifecycle.so
-          echo "DART_SMB2_LIFECYCLE_LIBRARY=$PWD/build/native/lifecycle/libdart_smb2_lifecycle.so" >> "$GITHUB_ENV"
-      - uses: subosito/flutter-action@v2.23.0
-        with:
-          channel: stable
-          cache: true
-      - run: flutter pub get
-      - name: Bootstrap Samba container + seed share
-        run: |
-          cp test/integration/.env.test.example test/integration/.env.test
-          # docker compose auto-creates this bind-mount source as root:root,
-          # but the Samba container writes as testuser (uid 1000, via
-          # `force user`) — without this it can't create files on the share.
-          mkdir -p test/integration/volumes/share
-          chmod 777 test/integration/volumes/share
-          SMB2_LIB_PATH="$PWD/build/native/dist/libsmb2_linux-x86_64.so" \
-            dart run test/integration/bootstrap.dart
-      - name: Run integration + smoke tests
-        run: |
-          test -f "$DART_SMB2_LIFECYCLE_LIBRARY"
-          dart test test/integration test/ffigen_smoke_test.dart --concurrency=1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
+      - run: dart pub get
+      - run: dart run test/integration/bootstrap.dart
+      - run: dart test -P ${{ matrix.mode }} test/integration
+        env:
+          SMB2_TEST_PIPELINED: ${{ matrix.mode == 'pipelined' && '1' || '0' }}
 
-  smoke-macos:
-    name: ffigen smoke test vs vanilla xcframework (macOS)
-    runs-on: macos-14
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: true
-      - name: Build vanilla xcframeworks
-        run: ./tool/native/build-apple.sh
-      - uses: subosito/flutter-action@v2.23.0
-        with:
-          channel: stable
-          cache: true
-      - run: flutter pub get
-      - name: Point the smoke test at the freshly built binary
-        run: |
-          LIB="$PWD/build/native/apple/libsmb2_macos.xcframework/macos-arm64_x86_64/libsmb2.framework/Versions/A/libsmb2"
-          test -f "$LIB"
-          printf '{"host":"","share":"","user":"","password":"","libPath":"%s","testFile":""}\n' "$LIB" \
-            > test/integration/.bootstrap-cache.json
-      - run: dart test test/ffigen_smoke_test.dart test/pool_connect_args_test.dart test/io_pipeline_test.dart
-
-  example-build:
-    name: Example build (${{ matrix.target }})
+  device:
+    name: Device ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: android
+          - name: Android
             os: ubuntu-24.04
-            build: flutter build apk --debug
-          - target: linux
+            server: '10.0.2.2'
+          - name: Linux
             os: ubuntu-24.04
-            build: flutter build linux --release
-          - target: macos
-            os: macos-14
-            build: flutter build macos --debug
-          - target: ios
-            os: macos-14
-            build: flutter build ios --debug --no-codesign
-          - target: windows
-            os: windows-2022
-            build: flutter build windows --release
-    runs-on: ${{ matrix.os }}
+            server: '127.0.0.1'
+          - name: macOS
+            os: macos-26
+          - name: iOS
+            os: macos-26
+          - name: Windows
+            os: windows-2025
     steps:
-      - uses: actions/checkout@v7
-      - name: Install Linux desktop deps
-        if: matrix.target == 'linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build libgtk-3-dev cmake clang pkg-config
-      - uses: actions/setup-java@v6
-        if: matrix.target == 'android'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: matrix.name == 'Android'
         with:
           distribution: temurin
           java-version: '17'
-      - uses: subosito/flutter-action@v2.23.0
+          # Gradle's distribution and dependencies, so a build does not
+          # hang on a download of them. The key is test_app's Gradle files.
+          cache: gradle
+          cache-dependency-path: |
+            test_app/android/*.gradle*
+            test_app/android/gradle/wrapper/gradle-wrapper.properties
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
+      - name: Start Samba and seed the share
+        if: matrix.server
+        run: |
+          dart pub get
+          dart run test/integration/bootstrap.dart
+      - name: Start Samba from Homebrew and seed the share
+        if: runner.os == 'macOS'
+        run: .github/scripts/smb_server_macos.sh
+      - name: Install Linux build dependencies
+        if: matrix.name == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libgtk-3-dev xvfb
+      - name: Enable KVM
+        if: matrix.name == 'Android'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
       - run: flutter pub get
-        working-directory: example
-      - run: ${{ matrix.build }}
-        working-directory: example
+        working-directory: test_app
+      - run: flutter analyze
+        if: matrix.name == 'Linux'
+        working-directory: test_app
+      # Gradle's downloads before the emulator, retried when one failed
+      # (see the script): a failed build inside the emulator step is not
+      # retried, and the test's own build then finds them in Gradle's cache.
+      - name: Build the debug APK (Gradle downloads, retried)
+        if: matrix.name == 'Android'
+        working-directory: test_app
+        run: ../.github/scripts/retry_downloads.sh flutter build apk --debug
+      - name: The APK has the library of every architecture
+        if: matrix.name == 'Android'
+        working-directory: test_app
+        run: |
+          unzip -l build/app/outputs/flutter-apk/app-debug.apk | grep -o 'lib/.*/libdart_smb2.so' | sort | tee libs.txt
+          diff libs.txt <(printf 'lib/%s/libdart_smb2.so\n' arm64-v8a armeabi-v7a x86_64)
+      - name: Integration tests (Android emulator)
+        if: matrix.name == 'Android'
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          working-directory: test_app
+          script: bash ../.github/scripts/android_integration_tests.sh emulator-5554 --dart-define=SMB2_TEST_HOST=${{ matrix.server }}
+      - name: Integration tests (Linux)
+        if: matrix.name == 'Linux'
+        working-directory: test_app
+        run: xvfb-run -a flutter test integration_test -d linux --dart-define=SMB2_TEST_HOST=${{ matrix.server }}
+      - name: Integration tests (macOS)
+        if: matrix.name == 'macOS'
+        working-directory: test_app
+        run: flutter test integration_test -d macos $SMB2_DEFINES
+      # The device slice of the xcframework, which no simulator loads.
+      - name: The app for a real iPhone
+        if: matrix.name == 'macOS'
+        working-directory: test_app
+        run: |
+          flutter build ios --debug --no-codesign
+          lib=build/ios/iphoneos/Runner.app/Frameworks/libdart_smb2.framework/libdart_smb2
+          test "$(lipo -archs "$lib")" = arm64
+      - name: Integration tests (iOS simulator)
+        if: matrix.name == 'iOS'
+        working-directory: test_app
+        timeout-minutes: 30
+        # A watchdog retries when flutter test misses the app on the
+        # simulator (flutter/flutter#181771); see the script.
+        run: |
+          udid="$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print(next(x["udid"] for r,v in d.items() if "iOS" in r for x in v if x["name"].startswith("iPhone")))')"
+          echo "UDID=$udid" >> "$GITHUB_ENV"
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b
+          bash ../.github/scripts/ios_integration_tests.sh "$udid" $SMB2_DEFINES
+      - name: Simulator log
+        if: failure() && matrix.name == 'iOS'
+        run: xcrun simctl spawn "$UDID" log show --last 15m --style compact --predicate 'process == "Runner"' | tail -200
+      - name: Integration tests (Windows)
+        if: matrix.name == 'Windows'
+        working-directory: test_app
+        shell: bash
+        run: flutter test integration_test -d windows
+      - name: Samba logs
+        if: failure() && matrix.server
+        run: docker logs dart-smb2-test
+      - name: Samba logs (Homebrew)
+        if: failure() && runner.os == 'macOS'
+        run: sudo tail -n 200 "$SMB2_LOGS"/* || true
