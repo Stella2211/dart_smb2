@@ -153,7 +153,9 @@ await pool.streamWrite(
 
 `length` is only there for the progress. If you leave it out, `total` is -1.
 
-Each piece of the stream is sent on its own, so many tiny pieces make a slow upload. The pieces of a web download are usually small. If yours are only a few kilobytes, gather them into larger ones of a megabyte or more.
+By default each nonempty piece gets its own write. For a file arriving in small pieces, pass `bufferSize: 1024 * 1024` to combine them into writes of up to 1 MiB. A short first piece goes out immediately. The rest wait for a full buffer or the end of the stream, so leave this option unset for a source that must send each piece as soon as it arrives.
+
+Progress follows completed writes. Buffered writes reuse native buffers until the stream ends. An error or cancellation discards any unsent partial buffer.
 
 ### Changing part of a file
 

@@ -275,47 +275,70 @@ mixin _PoolTransfers on _PoolCore, _PoolCalls, _PoolServerCopy {
   }
 
   /// Replaces the content of [path] with [chunks], written in order through
-  /// one handle, so only two chunks at most are in memory at a time, and
-  /// returns the bytes written.
+  /// one handle, and returns the bytes written.
+  ///
+  /// By default each nonempty input chunk is one write. With a positive
+  /// [bufferSize], writes take up to that many bytes each. A short first
+  /// chunk goes out immediately. After that, small chunks wait for a full
+  /// buffer or the end of the stream. Up to two native write buffers are
+  /// used in addition to the current input chunk.
   ///
   /// Each chunk goes to its own offset, so after a network failure the pool
   /// reconnects, reopens the file (without emptying it again) and writes the
   /// chunk once more.
   ///
   /// [onProgress] gets the bytes the server has taken so far and [length],
-  /// the total the caller expects (-1 when not given), after each chunk, as
+  /// the total the caller expects (-1 when not given), after each write, as
   /// [streamFile] reports a download.
   Future<int> streamWrite(
     String path,
     Stream<Uint8List> chunks, {
     int? length,
+    int? bufferSize,
     void Function(int sent, int total)? onProgress,
     Smb2CancelToken? cancelToken,
-  }) => _streamWrite(
-    path,
-    chunks,
-    length: length,
-    onProgress: onProgress,
-    cancelToken: cancelToken,
-  );
-
-  Future<int> _streamWrite(
-    String path,
-    Stream<Uint8List> chunks, {
-    int? length,
-    void Function(int sent, int total)? onProgress,
-    Smb2CancelToken? cancelToken,
-    bool temporary = false,
-  }) => _writeThrough(
-    path,
-    (writer) async {
+  }) async {
+    if (bufferSize != null && bufferSize <= 0) {
+      throw Smb2Exception(
+        'bufferSize must be positive',
+        type: Smb2ErrorType.invalidParam,
+        path: path,
+      );
+    }
+    Future<void> fill(_Sequential writer) async {
       final source = StreamIterator(chunks);
+      // Keep the buffers local to this stream. A pending write holds its
+      // own reference, so the next fill cannot reuse its bytes too soon.
+      ChunkPool? buffers;
+      NativeChunk? pending;
+      var used = 0;
       try {
         // A source that stalls does not hold a cancelled call.
         while (await _orCancel(source.moveNext(), cancelToken, path)) {
-          final chunk = source.current;
-          if (chunk.isNotEmpty) await writer.addBytes(chunk);
+          final data = source.current;
+          if (data.isEmpty) continue;
+          if (bufferSize == null ||
+              (writer.offset == 0 && data.length < bufferSize)) {
+            await writer.addBytes(data);
+            continue;
+          }
+          buffers ??= ChunkPool(keep: _writeAhead);
+          var start = 0;
+          while (start < data.length) {
+            pending ??= buffers.acquire(bufferSize);
+            final n = min(data.length - start, bufferSize - used);
+            pending.view(bufferSize).setRange(used, used + n, data, start);
+            start += n;
+            used += n;
+            if (used == bufferSize) {
+              await writer.addChunk(pending, used);
+              pending.release();
+              pending = null;
+              used = 0;
+            }
+          }
         }
+        if (pending != null) await writer.addChunk(pending, used);
       } catch (_) {
         final end = source.cancel();
         // A source that stalls may not end either: a cancelled call does
@@ -326,13 +349,20 @@ mixin _PoolTransfers on _PoolCore, _PoolCalls, _PoolServerCopy {
           await end.catchError((Object _) {});
         }
         rethrow;
+      } finally {
+        pending?.release();
+        buffers?.close();
       }
-    },
-    length: length,
-    onProgress: onProgress,
-    cancelToken: cancelToken,
-    temporary: temporary,
-  );
+    }
+
+    return _writeThrough(
+      path,
+      fill,
+      length: length,
+      onProgress: onProgress,
+      cancelToken: cancelToken,
+    );
+  }
 
   /// Opens [path] for writing, emptied, lets [fill] write it in order
   /// through a [_Sequential], and returns the bytes written. On a failure

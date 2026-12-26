@@ -699,6 +699,79 @@ void main() {
   });
 
   group('native buffers of the pool', () {
+    test('buffered streamWrite combines and splits pieces in order', () async {
+      final pool = await connectPool();
+      addTearDown(pool.disconnect);
+      final dst = scratch.path('buffered');
+      final allocated = ChunkPool.debugAllocated;
+      final freed = ChunkPool.debugFreed;
+      final progress = <int>[];
+      final data = pattern(43);
+      final pieces = [
+        Uint8List(0),
+        Uint8List.sublistView(data, 0, 3),
+        Uint8List.sublistView(data, 3, 6),
+        Uint8List(0),
+        Uint8List.sublistView(data, 6, 36),
+        Uint8List.sublistView(data, 36),
+      ];
+      final n = await pool.streamWrite(
+        dst,
+        Stream.fromIterable(pieces),
+        bufferSize: 9,
+        onProgress: (sent, _) => progress.add(sent),
+      );
+      expect(n, data.length);
+      expect(progress, [3, 12, 21, 30, 39, 43]);
+      expect(await pool.readFile(dst), data);
+      expect(ChunkPool.debugAllocated - allocated, inInclusiveRange(1, 2));
+      expect(
+        ChunkPool.debugFreed - freed,
+        ChunkPool.debugAllocated - allocated,
+      );
+    });
+
+    test(
+      'buffered streamWrite discards the partial buffer on cancel',
+      () async {
+        final pool = await connectPool(workers: 1);
+        addTearDown(pool.disconnect);
+        final dst = scratch.path('buffered_cancel');
+        final token = Smb2CancelToken();
+        final source = StreamController<Uint8List>();
+        addTearDown(source.close);
+        final allocated = ChunkPool.debugAllocated;
+        final freed = ChunkPool.debugFreed;
+        final write = pool.streamWrite(
+          dst,
+          source.stream,
+          bufferSize: 32,
+          cancelToken: token,
+        );
+        source.add(pattern(5));
+        source.add(pattern(7));
+        await eventually(() => ChunkPool.debugAllocated > allocated);
+        token.cancel();
+        await expectLater(write, throwsType(Smb2ErrorType.cancelled));
+        expect(source.hasListener, isFalse);
+        expect(ChunkPool.debugFreed - freed, 1);
+        // The first write may still be in flight on a pipelined worker.
+        expect(await pool.fileSize(dst), lessThanOrEqualTo(5));
+      },
+    );
+
+    test('streamWrite rejects zero bufferSize before truncating', () async {
+      final pool = await connectPool(workers: 1);
+      addTearDown(pool.disconnect);
+      final dst = scratch.path('buffered_invalid');
+      await pool.writeFile(dst, pattern(5));
+      await expectLater(
+        pool.streamWrite(dst, const Stream.empty(), bufferSize: 0),
+        throwsType(Smb2ErrorType.invalidParam),
+      );
+      expect(await pool.readFile(dst), pattern(5));
+    });
+
     test('a download reuses them and leaves none held', () async {
       final pool = await connectPool();
       try {
