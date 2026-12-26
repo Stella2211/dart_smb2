@@ -279,7 +279,10 @@ final class Smb2Pool extends _PoolCore
     cancelToken?.throwIfCancelled();
     final board = pipelined ? LinkBoard.allocate(workers) : 0;
     final pool = Smb2Pool._(
-      List.generate(initial, (i) => Slot(interactive: i < interactiveWorkers!)),
+      List.generate(
+        initial,
+        (i) => Slot(interactive: i < interactiveWorkers!, line: i),
+      ),
       params,
       board,
       initial,

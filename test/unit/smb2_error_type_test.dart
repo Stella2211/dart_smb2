@@ -6,6 +6,28 @@ import 'package:dart_smb2/dart_smb2.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test('a reply that failed verification cannot disable protection', () {
+    for (final message in [
+      'Session setup reply is not signed but signing is required',
+      'Wrong signature in received PDU',
+      'PDU for command 8 is not signed but signing is required',
+      'Unencrypted PDU received on an encrypted session',
+      'Failed to decrypyt pdu',
+      'Failed to decrypt PDU',
+      'Transform header received before the session opened',
+      'Server does not support signing: wrong signature in received PDU',
+    ]) {
+      final error = Smb2Exception(
+        message,
+        type: Smb2ErrorType.fromMessage(message),
+      );
+      expect(error.isIntegrityFailure, isTrue, reason: message);
+      expect(error.isSecurityUnsupported, isFalse, reason: message);
+    }
+    const lost = Smb2Exception('POLLHUP', type: Smb2ErrorType.connection);
+    expect(lost.isIntegrityFailure, isFalse);
+  });
+
   test('only unavailable session protection is reported as unsupported', () {
     for (final (message, expected) in const [
       ('Signing requested but server does not support signing.', true),

@@ -123,6 +123,13 @@ enum Smb2ErrorType {
   static bool isSecurityUnsupported(String message) =>
       _unsupportedProtection.any(message.toLowerCase().contains);
 
+  /// Whether a reply failed verification, including during session setup.
+  static bool isIntegrityFailure(String message) {
+    final text = message.toLowerCase();
+    return text.contains(_unsignedSetup) ||
+        _integrityMarkers.any(text.contains);
+  }
+
   /// Classifies a libsmb2 failure from everything it reported.
   ///
   /// In order, the first that gives a type wins:
@@ -168,23 +175,28 @@ const _unsupportedProtection = <String>[
   'an anonymous session has no key to sign with',
 ];
 
+const _unsignedSetup = 'session setup reply is not signed';
+
 const _unprotectedMarkers = <String>[
   ..._unsupportedProtection,
-  'session setup reply is not signed',
+  _unsignedSetup,
   'session key is not available',
 ];
 
-/// Substrings of libsmb2's transport-failure messages (socket.c, sync.c,
-/// libsmb2.c, pdu.c).
-const _connectionMarkers = <String>[
-  // A reply that fails the signature or the encryption of its session:
-  // altered on the way, or not from the server.
+// These close the connection, but a less protected retry is unsafe.
+const _integrityMarkers = <String>[
   'wrong signature in received pdu',
   'is not signed but signing is required',
   'unencrypted pdu received',
   'failed to decrypyt pdu', // sic, upstream's spelling
   'failed to decrypt pdu',
   'transform header received before',
+];
+
+/// Substrings of libsmb2's transport-failure messages (socket.c, sync.c,
+/// libsmb2.c, pdu.c).
+const _connectionMarkers = <String>[
+  ..._integrityMarkers,
   'pollhup',
   'pollerr',
   'socket error',

@@ -84,8 +84,11 @@ final class Slot {
   /// serve [Interactive] requests only.
   final bool interactive;
 
+  /// Stable link-board index, even when another idle slot is removed.
+  final int line;
+
   /// A slot whose worker is still to connect.
-  Slot({this.interactive = false}) : worker = Worker.absent();
+  Slot({this.interactive = false, this.line = 0}) : worker = Worker.absent();
 }
 
 /// A file opened through a [Smb2Pool], bound to one of its workers.

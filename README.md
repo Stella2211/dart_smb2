@@ -3,7 +3,8 @@
 Use this fork by Git revision. The pub.dev install snippet below refers to the upstream package.
 `Smb2Pool.connect` accepts `minWorkers` and `idleTimeout` to keep an idle share at one worker.
 `Smb2Exception.isSecurityUnsupported` distinguishes an unavailable session protection mode
-from authentication, permission and signature failures.
+from authentication and permission failures. Check `isIntegrityFailure` before retrying
+a connection. A reply that failed verification must never trigger weaker protection.
 
 The Dart build hook verifies and bundles the upstream libsmb2-r26 release.
 [The manifest](tool/libsmb2_manifest.json) pins libsmb2, OpenSSL, the public build scripts,

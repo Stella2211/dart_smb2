@@ -35,7 +35,12 @@ abstract class _PoolCore {
         _slots.any((s) => s.load == 0)) {
       return;
     }
-    final slot = Slot();
+    final used = _slots.map((slot) => slot.line).toSet();
+    var line = minWorkers;
+    while (used.contains(line)) {
+      line++;
+    }
+    final slot = Slot(line: line);
     _slots.add(slot);
     _reconnect(slot, slot.worker).ignore();
     final timeout = _idleTimeout;
@@ -46,20 +51,19 @@ abstract class _PoolCore {
     );
   }
 
-  // A pipelined worker owns the line at its slot index. Only remove
-  // trailing slots and wait for their closes before reusing a line.
+  // Keep a worker's link-board line reserved while it logs off.
   void _retireIdle(Duration timeout) {
-    while (_slots.length > minWorkers) {
-      final slot = _slots.last;
+    for (var i = _slots.length - 1; i >= minWorkers; i--) {
+      final slot = _slots[i];
       if (slot.load != 0 ||
           slot.openHandles != 0 ||
           slot.reconnecting != null ||
           slot.probe != null ||
           !slot.worker.isUsable ||
           slot.worker.idleFor < timeout) {
-        return;
+        continue;
       }
-      _slots.removeLast();
+      _slots.removeAt(i);
       _retiring++;
       final close = slot.worker.close();
       _reconnects.add(close);
@@ -68,6 +72,7 @@ abstract class _PoolCore {
         _reconnects.remove(close);
       }).ignore();
     }
+    if (_slots.length > minWorkers) return;
     _retireTimer?.cancel();
     _retireTimer = null;
   }
@@ -174,7 +179,7 @@ abstract class _PoolCore {
         // Keepalives must not reset the retirement clock of spare workers.
         if (_idleTimeout != null &&
             slot.openHandles == 0 &&
-            _slots.indexOf(slot) >= minWorkers) {
+            slot.line >= minWorkers) {
           continue;
         }
         if (slot.worker.idleFor >= every) _probe(slot).ignore();
@@ -1292,7 +1297,7 @@ abstract class _PoolCore {
       abort: _closing,
       previousSession: free && _lostSessions.contains(lost) ? lost : 0,
       board: _board,
-      line: _slots.indexOf(slot),
+      line: slot.line,
     );
     if (_lostSessions.contains(worker.session)) {
       _lostSessions.clear();
@@ -1495,7 +1500,7 @@ abstract class _PoolCore {
         _params,
         abort: cancelToken,
         board: _board,
-        line: _slots.indexOf(slot),
+        line: slot.line,
       );
     } catch (e) {
       cancelToken?.throwIfCancelled();

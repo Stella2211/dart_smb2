@@ -92,7 +92,12 @@ final class Smb2Exception implements Exception {
   bool get isSecurityUnsupported =>
       type == Smb2ErrorType.accessDenied &&
       ntStatus == null &&
+      !isIntegrityFailure &&
       Smb2ErrorType.isSecurityUnsupported(message);
+
+  /// Whether the peer's reply failed signature or encryption checks.
+  /// Do not retry with weaker protection, even for a connection failure.
+  bool get isIntegrityFailure => Smb2ErrorType.isIntegrityFailure(message);
 
   /// The server rejected the credentials. A server that maps unknown users
   /// to guest refuses them at the share instead, with
